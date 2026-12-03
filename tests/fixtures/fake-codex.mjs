@@ -32,6 +32,23 @@ lines.on("line", async (line) => {
     case "thread/resume":
       result = { thread: { id: params.threadId } };
       break;
+    case "externalAgentConfig/import": {
+      const [session] = params.migrationItems[0].details.sessions;
+      const capture = process.env.TEST_CODEX_IMPORT_CAPTURE;
+      if (capture) fs.copyFileSync(session.path, capture);
+      const message = process.env.TEST_CODEX_IMPORT_FAILURE;
+      send({ method: "externalAgentConfig/import/completed", params: { importId: "unrelated", itemTypeResults: [] } });
+      send({
+        method: "externalAgentConfig/import/completed",
+        params: { importId: "import-1", itemTypeResults: [{
+          itemType: "SESSIONS",
+          successes: message ? [] : [{ source: session.path, target: "imported-thread" }],
+          failures: message ? [{ message }] : []
+        }] }
+      });
+      result = { importId: "import-1" };
+      break;
+    }
     case "turn/start":
     case "review/start": {
       const turn = { id: "test-turn", status: "completed" };

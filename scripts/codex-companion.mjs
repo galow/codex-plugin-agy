@@ -53,6 +53,7 @@ import {
   runTrackedJob,
   SESSION_ID_ENV
 } from "./lib/tracked-jobs.mjs";
+import { transferSession } from "./lib/session-transfer.mjs";
 import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
 import {
   renderNativeReviewResult,
@@ -85,6 +86,7 @@ function printUsage() {
       "  node scripts/codex-companion.mjs result [job-id] [--json]",
       "  node scripts/codex-companion.mjs cancel [job-id] [--json]",
       "  node scripts/codex-companion.mjs task-resume-candidate [--json]",
+      "  node scripts/codex-companion.mjs transfer [--session-id <id>] [--source <transcript.jsonl>] [--cwd <path>] [--json]",
       "  node scripts/codex-companion.mjs shutdown [--cwd <path>] [--json]",
       "",
       "Job commands and setup accept --session-id <id> (or CODEX_COMPANION_SESSION_ID / ANTIGRAVITY_CONVERSATION_ID)."
@@ -980,6 +982,26 @@ async function handleShutdown(argv) {
   outputCommandResult({ workspaceRoot, stopped }, rendered, options.json);
 }
 
+async function handleTransfer(argv) {
+  const { options, positionals } = parseCommandInput(argv, {
+    valueOptions: ["cwd", "source"],
+    booleanOptions: ["json"]
+  });
+  if (positionals.length) {
+    throw new Error("Unexpected transfer arguments. Use --source <transcript.jsonl> or --session-id <id>.");
+  }
+
+  const cwd = resolveCommandCwd(options);
+  const sessionId = getCurrentSessionId({ sessionId: options["session-id"] });
+  const result = await transferSession(cwd, { source: options.source, sessionId });
+  const rendered = [
+    `Transferred ${result.messages} messages into a Codex thread.`,
+    `Codex session ID: ${result.threadId}`,
+    `Resume in Codex: ${result.resumeCommand}`
+  ].join("\n");
+  outputCommandResult(result, `${rendered}\n`, options.json);
+}
+
 async function main() {
   const [subcommand, ...argv] = process.argv.slice(2);
   if (!subcommand || subcommand === "help" || subcommand === "--help") {
@@ -1019,6 +1041,9 @@ async function main() {
       break;
     case "cancel":
       await handleCancel(argv);
+      break;
+    case "transfer":
+      await handleTransfer(argv);
       break;
     case "shutdown":
       await handleShutdown(argv);
