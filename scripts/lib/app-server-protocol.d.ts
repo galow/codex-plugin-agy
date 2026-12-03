@@ -6,8 +6,6 @@ import type {
   ServerNotification
 } from "../../.generated/app-server-types/index.js";
 import type {
-  ThreadInjectItemsParams,
-  ThreadInjectItemsResponse,
   ReviewStartParams,
   ReviewStartResponse,
   ReviewTarget,
@@ -59,7 +57,6 @@ export interface CodexAppServerClientOptions {
 
 export interface AppServerMethodMap {
   initialize: { params: InitializeParams; result: InitializeResponse };
-  "thread/inject_items": { params: ThreadInjectItemsParams; result: ThreadInjectItemsResponse };
   "thread/start": { params: ThreadStartParams; result: ThreadStartResponse };
   "thread/resume": { params: ThreadResumeParams; result: ThreadResumeResponse };
   "thread/name/set": { params: ThreadSetNameParams; result: ThreadSetNameResponse };

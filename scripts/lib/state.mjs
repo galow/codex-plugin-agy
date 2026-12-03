@@ -1,143 +1,87 @@
 // Modified for the Antigravity port of OpenAI codex-plugin-cc.
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { atomicWriteJson, readOptionalJson } from "./fs.mjs";
 import { withStateLock } from "./state-lock.mjs";
 import { resolveWorkspaceRoot } from "./workspace.mjs";
 
-const STATE_VERSION = 1;
-const PLUGIN_DATA_ENV = "CODEX_COMPANION_DATA";
-const FALLBACK_STATE_ROOT_DIR = path.join(os.tmpdir(), "antigravity-codex-companion");
-const STATE_FILE_NAME = "state.json";
-const JOBS_DIR_NAME = "jobs";
 const MAX_JOBS = 50;
+const DEFAULT_CONFIG = { stopReviewGate: false };
 
-function nowIso() {
-  return new Date().toISOString();
+function isOwnedDirectory(stat, uid) {
+  return stat?.isDirectory() && (uid === undefined || stat.uid === uid);
 }
 
-function defaultState() {
-  return {
-    version: STATE_VERSION,
-    config: {
-      stopReviewGate: false
-    },
-    jobs: []
-  };
+function ensurePrivateDirectory(dir) {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const uid = process.getuid?.();
+  const stat = fs.lstatSync(dir);
+  if (!isOwnedDirectory(stat, uid)) throw new Error(`Expected a user-owned directory at ${dir}.`);
+  if (uid !== undefined && (stat.mode & 0o777) !== 0o700) fs.chmodSync(dir, 0o700);
+  return dir;
 }
 
 export function resolveStateDir(cwd) {
-  const workspaceRoot = resolveWorkspaceRoot(cwd);
-  let canonicalWorkspaceRoot = workspaceRoot;
-  try {
-    canonicalWorkspaceRoot = fs.realpathSync.native(workspaceRoot);
-  } catch {
-    canonicalWorkspaceRoot = workspaceRoot;
-  }
+  const workspace = resolveWorkspaceRoot(cwd);
+  const canonical = fs.realpathSync.native(workspace);
+  const slug = path.basename(workspace).replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "workspace";
+  const hash = createHash("sha256").update(canonical).digest("hex").slice(0, 16);
+  const name = `${slug}-${hash}`;
+  const custom = process.env.CODEX_COMPANION_DATA;
+  if (custom) return ensurePrivateDirectory(path.join(custom, "state", name));
 
-  const slugSource = path.basename(workspaceRoot) || "workspace";
-  const slug = slugSource.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "workspace";
-  const hash = createHash("sha256").update(canonicalWorkspaceRoot).digest("hex").slice(0, 16);
-  const pluginDataDir = process.env[PLUGIN_DATA_ENV];
-  const stateRoot = pluginDataDir ? path.join(pluginDataDir, "state") : FALLBACK_STATE_ROOT_DIR;
-  return path.join(stateRoot, `${slug}-${hash}`);
-}
-
-export function resolveStateFile(cwd) {
-  return path.join(resolveStateDir(cwd), STATE_FILE_NAME);
-}
-
-export function resolveJobsDir(cwd) {
-  return path.join(resolveStateDir(cwd), JOBS_DIR_NAME);
-}
-
-export function ensureStateDir(cwd) {
-  fs.mkdirSync(resolveJobsDir(cwd), { recursive: true });
-}
-
-export function loadState(cwd) {
-  const stateFile = resolveStateFile(cwd);
-  if (!fs.existsSync(stateFile)) {
-    return defaultState();
-  }
-
-  try {
-    const parsed = JSON.parse(fs.readFileSync(stateFile, "utf8"));
-    return {
-      ...defaultState(),
-      ...parsed,
-      config: {
-        ...defaultState().config,
-        ...(parsed.config ?? {})
-      },
-      jobs: Array.isArray(parsed.jobs) ? parsed.jobs : []
-    };
-  } catch (error) {
-    if (error.code === "ENOENT") return defaultState();
-    throw new Error(`Cannot read Codex job state at ${stateFile}.`, { cause: error });
-  }
-}
-
-function pruneJobs(jobs) {
-  const sorted = [...jobs]
-    .sort((left, right) => String(right.updatedAt ?? "").localeCompare(String(left.updatedAt ?? "")));
-  return sorted.filter((job, index) => index < MAX_JOBS || job.status === "queued" || job.status === "running");
-}
-
-function removeFileIfExists(filePath) {
-  if (filePath && fs.existsSync(filePath)) {
-    fs.unlinkSync(filePath);
-  }
-}
-
-function atomicWriteJson(file, value) {
-  const temp = file + "." + randomUUID() + ".tmp";
-  try {
-    fs.writeFileSync(temp, JSON.stringify(value, null, 2) + "\n", { mode: 0o600 });
-    fs.renameSync(temp, file);
-  } finally {
-    fs.rmSync(temp, { force: true });
-  }
-}
-
-function commitState(cwd, state, previousJobs) {
-  ensureStateDir(cwd);
-  const nextJobs = pruneJobs(state.jobs ?? []);
-  const nextState = {
-    version: STATE_VERSION,
-    config: {
-      ...defaultState().config,
-      ...(state.config ?? {})
-    },
-    jobs: nextJobs
-  };
-
-  atomicWriteJson(resolveStateFile(cwd), nextState);
-  const retainedIds = new Set(nextJobs.map((job) => job.id));
-  for (const job of previousJobs) {
-    if (retainedIds.has(job.id)) {
-      continue;
+  const uid = process.getuid?.();
+  const legacyRoot = path.join(os.tmpdir(), "antigravity-codex-companion");
+  const legacyStat = fs.lstatSync(legacyRoot, { throwIfNoEntry: false });
+  // Keep absolute job/log paths and active brokers from an existing owned installation.
+  if (isOwnedDirectory(legacyStat, uid) && (uid === undefined || !(legacyStat.mode & 0o022))) {
+    const legacyDir = path.join(legacyRoot, name);
+    const stat = fs.lstatSync(legacyDir, { throwIfNoEntry: false });
+    if (isOwnedDirectory(stat, uid) && (uid === undefined || !(stat.mode & 0o022))) {
+      return ensurePrivateDirectory(legacyDir);
     }
-    removeJobFile(resolveJobFile(cwd, job.id));
-    removeFileIfExists(job.logFile);
   }
-
-  return nextState;
+  // Windows supplies a per-user temp directory and inherits its ACL.
+  const root = ensurePrivateDirectory(uid === undefined ? legacyRoot : `${legacyRoot}-${uid}`);
+  return ensurePrivateDirectory(path.join(root, name));
 }
 
-export function updateState(cwd, mutate) {
-  return withStateLock(resolveStateDir(cwd), () => {
-    const state = loadState(cwd);
-    const previousJobs = [...state.jobs];
-    mutate(state);
-    return commitState(cwd, state, previousJobs);
-  });
+// Version 1 also kept summaries in state.json. Finish the conversion under the
+// writer lock so an interrupted migration can safely run again.
+function migrateIndex(dir) {
+  const file = path.join(dir, "state.json");
+  const state = readOptionalJson(file);
+  if (!Array.isArray(state?.jobs)) return;
+  const jobs = ensurePrivateDirectory(path.join(dir, "jobs"));
+  if (process.getuid) {
+    for (const entry of fs.readdirSync(jobs, { withFileTypes: true })) {
+      if (entry.isFile() && entry.name.endsWith(".log")) fs.chmodSync(path.join(jobs, entry.name), 0o600);
+    }
+  }
+  for (const summary of state.jobs) {
+    const jobFile = path.join(jobs, summary.id + ".json");
+    const detail = readOptionalJson(jobFile);
+    // Older releases stored the final summary and timestamps only in the index.
+    // A full record written by a newer transition takes precedence, even if
+    // the old process stopped before publishing the corresponding index entry.
+    const merged = { ...summary, ...detail };
+    if (detail && !detail.updatedAt && detail.status === summary.status) Object.assign(merged, summary);
+    atomicWriteJson(jobFile, merged);
+  }
+  atomicWriteJson(file, { version: 2, config: state.config ?? DEFAULT_CONFIG });
 }
 
-export function saveState(cwd, state) {
-  return withStateLock(resolveStateDir(cwd), () => commitState(cwd, state, loadState(cwd).jobs));
+function jobSummaries(jobsDir) {
+  const summaries = [];
+  for (const entry of fs.readdirSync(jobsDir, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+    const { request, rendered, result, ...summary } = readOptionalJson(path.join(jobsDir, entry.name));
+    summaries.push(summary);
+  }
+  return summaries.sort((a, b) => String(b.updatedAt ?? "").localeCompare(String(a.updatedAt ?? "")));
 }
 
 export function generateJobId(prefix = "job") {
@@ -145,24 +89,27 @@ export function generateJobId(prefix = "job") {
   return `${prefix}-${Date.now().toString(36)}-${random}`;
 }
 
-// Commit the full job before publishing its summary, under the repository lock.
-// A worker or cancellation may win the race between reading and updating a job.
 export function transitionJob(cwd, id, change) {
-  let next = null;
-  updateState(cwd, (state) => {
-    const index = state.jobs.findIndex((job) => job.id === id);
-    const file = resolveJobFile(cwd, id);
-    const previous = fs.existsSync(file) ? readJobFile(file) : state.jobs[index];
+  const dir = resolveStateDir(cwd);
+  return withStateLock(dir, () => {
+    migrateIndex(dir);
+    const jobs = ensurePrivateDirectory(path.join(dir, "jobs"));
+    const file = path.join(jobs, id + ".json");
+    const previous = readOptionalJson(file);
     const patch = change(previous);
-    if (!patch) return;
-    const timestamp = nowIso();
-    next = { createdAt: timestamp, ...previous, ...patch, id, updatedAt: timestamp };
+    if (!patch) return null;
+    const timestamp = new Date().toISOString();
+    const next = { createdAt: timestamp, ...previous, ...patch, id, updatedAt: timestamp };
     atomicWriteJson(file, next);
-    const { request, rendered, result, ...summary } = next;
-    if (index === -1) state.jobs.unshift(summary);
-    else state.jobs[index] = summary;
+    if (!previous || previous.status !== next.status) {
+      for (const job of jobSummaries(jobs).slice(MAX_JOBS)) {
+        if (job.status === "queued" || job.status === "running") continue;
+        fs.rmSync(path.join(jobs, job.id + ".log"), { force: true });
+        fs.rmSync(path.join(jobs, job.id + ".json"), { force: true });
+      }
+    }
+    return next;
   });
-  return next;
 }
 
 export function upsertJob(cwd, patch) {
@@ -170,45 +117,32 @@ export function upsertJob(cwd, patch) {
 }
 
 export function listJobs(cwd) {
-  return loadState(cwd).jobs;
+  const dir = resolveStateDir(cwd);
+  return withStateLock(dir, () => {
+    migrateIndex(dir);
+    return jobSummaries(ensurePrivateDirectory(path.join(dir, "jobs")));
+  });
 }
 
 export function setConfig(cwd, key, value) {
-  return updateState(cwd, (state) => {
-    state.config = {
-      ...state.config,
-      [key]: value
-    };
+  const dir = resolveStateDir(cwd);
+  return withStateLock(dir, () => {
+    migrateIndex(dir);
+    const file = path.join(dir, "state.json");
+    const config = { ...DEFAULT_CONFIG, ...readOptionalJson(file)?.config, [key]: value };
+    atomicWriteJson(file, { version: 2, config });
   });
 }
 
 export function getConfig(cwd) {
-  return loadState(cwd).config;
-}
-
-export function writeJobFile(cwd, jobId, payload) {
-  ensureStateDir(cwd);
-  const jobFile = resolveJobFile(cwd, jobId);
-  atomicWriteJson(jobFile, payload);
-  return jobFile;
-}
-
-export function readJobFile(jobFile) {
-  return JSON.parse(fs.readFileSync(jobFile, "utf8"));
-}
-
-function removeJobFile(jobFile) {
-  if (fs.existsSync(jobFile)) {
-    fs.unlinkSync(jobFile);
-  }
-}
-
-export function resolveJobLogFile(cwd, jobId) {
-  ensureStateDir(cwd);
-  return path.join(resolveJobsDir(cwd), `${jobId}.log`);
+  return { ...DEFAULT_CONFIG, ...readOptionalJson(path.join(resolveStateDir(cwd), "state.json"))?.config };
 }
 
 export function resolveJobFile(cwd, jobId) {
-  ensureStateDir(cwd);
-  return path.join(resolveJobsDir(cwd), `${jobId}.json`);
+  return path.join(resolveStateDir(cwd), "jobs", jobId + ".json");
+}
+
+export function resolveJobLogFile(cwd, jobId) {
+  const jobs = ensurePrivateDirectory(path.join(resolveStateDir(cwd), "jobs"));
+  return path.join(jobs, jobId + ".log");
 }

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -12,6 +13,25 @@ export function createTempDir(prefix = "codex-plugin-") {
 
 export function readJsonFile(filePath) {
   return JSON.parse(fs.readFileSync(filePath, "utf8"));
+}
+
+export function readOptionalJson(file) {
+  try {
+    return readJsonFile(file);
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw new Error(`Cannot read Codex state at ${file}.`, { cause: error });
+  }
+}
+
+export function atomicWriteJson(file, value) {
+  const temp = file + "." + randomUUID() + ".tmp";
+  try {
+    fs.writeFileSync(temp, JSON.stringify(value, null, 2) + "\n", { mode: 0o600 });
+    fs.renameSync(temp, file);
+  } finally {
+    fs.rmSync(temp, { force: true });
+  }
 }
 
 export function writeJsonFile(filePath, value) {

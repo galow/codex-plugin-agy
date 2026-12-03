@@ -53,7 +53,6 @@ import {
   runTrackedJob,
   SESSION_ID_ENV
 } from "./lib/tracked-jobs.mjs";
-import { transferSession } from "./lib/session-transfer.mjs";
 import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
 import {
   renderNativeReviewResult,
@@ -86,7 +85,6 @@ function printUsage() {
       "  node scripts/codex-companion.mjs result [job-id] [--json]",
       "  node scripts/codex-companion.mjs cancel [job-id] [--json]",
       "  node scripts/codex-companion.mjs task-resume-candidate [--json]",
-      "  node scripts/codex-companion.mjs transfer [--session-id <id>|--source <transcript.jsonl>] [--json]",
       "  node scripts/codex-companion.mjs shutdown [--cwd <path>] [--json]",
       "",
       "Job commands and setup accept --session-id <id> (or CODEX_COMPANION_SESSION_ID / ANTIGRAVITY_CONVERSATION_ID)."
@@ -1022,12 +1020,6 @@ async function main() {
     case "cancel":
       await handleCancel(argv);
       break;
-    case "transfer": {
-      const { options } = parseCommandInput(argv, { valueOptions: ["cwd", "source"], booleanOptions: ["json"] });
-      const result = await transferSession(resolveCommandCwd(options), options.source, getCurrentSessionId({ sessionId: options["session-id"] }));
-      outputCommandResult(result, `Copied ${result.messages} messages. Resume with: ${result.resumeCommand}\n`, options.json);
-      break;
-    }
     case "shutdown":
       await handleShutdown(argv);
       break;

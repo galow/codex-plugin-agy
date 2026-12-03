@@ -88,3 +88,18 @@ export async function waitUntil(check, timeout = 5000) {
     await delay(20);
   }
 }
+
+export function writeTranscript(workspace, steps) {
+  const file = path.join(workspace.root, "transcript.jsonl");
+  fs.writeFileSync(file, steps.map((step) => JSON.stringify(step)).join("\n"));
+  return file;
+}
+
+export function runToolHook(workspace, hookEventName, stepIdx, toolCall, extra = {}) {
+  const script = fileURLToPath(new URL("../../scripts/review-tool-hook.mjs", import.meta.url));
+  const pre = hookEventName === "PreToolUse";
+  const input = { cwd: workspace.cwd, conversationId: "current", hookEventName, stepIdx, toolCall, ...extra };
+  const result = runScript(workspace, script, [pre ? "pre" : "post"], { input: JSON.stringify(input) });
+  assert.equal(result.stderr, "");
+  assert.deepEqual(jsonOutput(result), pre ? { decision: "allow" } : {});
+}

@@ -14,7 +14,6 @@
   },
   "include": [
     "scripts/lib/app-server.mjs",
-    "scripts/lib/session-transfer.mjs",
     "scripts/lib/codex.mjs",
     "scripts/lib/fs.mjs",
     "scripts/lib/process.mjs",

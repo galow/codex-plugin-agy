@@ -11,6 +11,7 @@ import { getCodexAvailability } from "./lib/codex.mjs";
 import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
 import { getConfig, listJobs } from "./lib/state.mjs";
 import { filterJobsForCurrentSession, getCurrentSessionId, sortJobsNewestFirst } from "./lib/job-control.mjs";
+import { currentTurnEdits } from "./lib/turn-edits.mjs";
 import { SESSION_ID_ENV } from "./lib/tracked-jobs.mjs";
 import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
 
@@ -41,14 +42,15 @@ function getHookSessionId(input) {
   return getCurrentSessionId({ sessionId: input.conversationId || input.session_id });
 }
 
-function buildStopReviewPrompt(input = {}) {
+function buildStopReviewPrompt(input, files) {
   const task = String(input.lastUserInput ?? "").trim();
   const template = loadPromptTemplate(ROOT_DIR, "stop-review-gate");
   const context = task
     ? ["Task from the user:", task].join("\n")
     : "";
   return interpolateTemplate(template, {
-    TASK_CONTEXT: context
+    TASK_CONTEXT: context,
+    EDITED_FILES: JSON.stringify(files)
   });
 }
 
@@ -91,17 +93,18 @@ function parseStopReviewOutput(rawOutput) {
   };
 }
 
-function runStopReview(cwd, input = {}) {
+function runStopReview(cwd, input, files) {
   const scriptPath = path.join(SCRIPT_DIR, "codex-companion.mjs");
-  const prompt = buildStopReviewPrompt(input);
+  const prompt = buildStopReviewPrompt(input, files);
   const sessionId = getHookSessionId(input);
   const childEnv = {
     ...process.env,
     ...(sessionId ? { [SESSION_ID_ENV]: sessionId } : {})
   };
-  const result = spawnSync(process.execPath, [scriptPath, "stop-review", "--json", "--", prompt], {
+  const result = spawnSync(process.execPath, [scriptPath, "stop-review", "--json"], {
     cwd,
     env: childEnv,
+    input: prompt,
     encoding: "utf8",
     timeout: STOP_REVIEW_TIMEOUT_MS
   });
@@ -136,7 +139,7 @@ function runStopReview(cwd, input = {}) {
   }
 }
 
-function main() {
+async function main() {
   const input = readHookInput();
   if (
     !input.cwd ||
@@ -163,6 +166,13 @@ function main() {
     return;
   }
 
+  const files = await currentTurnEdits(input, workspaceRoot, getHookSessionId(input));
+  if (!files.length) {
+    logNote(runningTaskNote);
+    emitDecision({});
+    return;
+  }
+
   const setupNote = buildSetupNote(cwd);
   if (setupNote) {
     logNote(setupNote);
@@ -171,7 +181,7 @@ function main() {
     return;
   }
 
-  const review = runStopReview(cwd, input);
+  const review = runStopReview(cwd, input, files);
   if (!review.ok) {
     emitDecision({
       decision: "continue",
@@ -185,7 +195,7 @@ function main() {
 }
 
 try {
-  main();
+  await main();
 } catch (error) {
   const message = error instanceof Error ? error.message : String(error);
   process.stderr.write(`${message}\n`);

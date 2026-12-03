@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
 import { listJobs, setConfig, upsertJob } from "../scripts/lib/state.mjs";
-import { hookScript, jsonOutput, makeWorkspace, readTrace, runScript } from "./fixtures/workspace.mjs";
+import { hookScript, jsonOutput, makeWorkspace, readTrace, runScript, runToolHook, writeTranscript } from "./fixtures/workspace.mjs";
 
 function runHook(workspace, input, env) {
   const payload = { cwd: workspace.cwd, terminationReason: "NO_TOOL_CALL", ...input };
@@ -48,7 +51,11 @@ test("stop hook gives conversationId precedence and retains legacy and environme
 test("normal stop launches a scoped review using the user request", (t) => {
   const workspace = makeWorkspace(t);
   setConfig(workspace.cwd, "stopReviewGate", true);
+  const request = "Fix the settlement calculation.";
+  const transcriptPath = writeTranscript(workspace, [{ type: "USER_INPUT", step_index: 3, content: request }]);
+  runToolHook(workspace, "PostToolUse", 5, { name: "edit_file", args: { Path: "settlement.js" } });
   const result = runHook(workspace, {
+    transcriptPath,
     conversationId: "current",
     session_id: "legacy",
     lastUserInput: "Fix the settlement calculation."
@@ -61,5 +68,66 @@ test("normal stop launches a scoped review using the user request", (t) => {
   const turn = readTrace(workspace).find(({ method }) => method === "turn/start");
   assert.equal(turn.sessionId, "current");
   assert.match(turn.params.input[0].text, /Fix the settlement calculation\./);
-  assert.match(turn.params.input[0].text, /Return ALLOW if you find no direct code changes related to the request/);
+  assert.match(turn.params.input[0].text, /settlement\.js/);
+});
+
+test("read-only shell commands leave a previously dirty worktree outside the review", (t) => {
+  const ws = makeWorkspace(t);
+  const git = (...args) => execFileSync("git", args, { cwd: ws.cwd, stdio: "pipe" });
+  git("init");
+  setConfig(ws.cwd, "stopReviewGate", true);
+  fs.writeFileSync(path.join(ws.cwd, "earlier.js"), "prior work\n");
+  const request = "Check this change";
+  const transcriptPath = writeTranscript(ws, [
+    { type: "USER_INPUT", step_index: 0, content: request },
+    { type: "USER_INPUT", step_index: 5, content: `<USER_REQUEST>\n${request}\n</USER_REQUEST>` }
+  ]);
+  const edit = { name: "edit_file", args: { Path: "earlier.js" } };
+  runToolHook(ws, "PostToolUse", 2, edit);
+  runToolHook(ws, "PostToolUse", 6, edit, { error: "edit failed" });
+  runToolHook(ws, "PostToolUse", 7, edit, { conversationId: "another-chat" });
+  const shell = { id: "read", name: "run_command" };
+  runToolHook(ws, "PreToolUse", 8, shell);
+  git("status", "--short");
+  runToolHook(ws, "PostToolUse", 9, shell);
+  assert.deepEqual(jsonOutput(runHook(ws, { conversationId: "current", transcriptPath, lastUserInput: request })), {});
+  assert.deepEqual(listJobs(ws.cwd), []);
+  assert.deepEqual(readTrace(ws), []);
+});
+
+test("shell evidence includes only changed paths, including a change committed by the command", (t) => {
+  const ws = makeWorkspace(t);
+  const git = (...args) => execFileSync("git", args, { cwd: ws.cwd, stdio: "pipe" });
+  git("init");
+  fs.writeFileSync(path.join(ws.cwd, "tracked.js"), "original");
+  git("add", "tracked.js");
+  git("-c", "user.name=Sample", "-c", "user.email=sample@example.invalid", "commit", "-m", "Initial");
+  fs.writeFileSync(path.join(ws.cwd, "unrelated.js"), "older");
+  setConfig(ws.cwd, "stopReviewGate", true);
+  const transcriptPath = writeTranscript(ws, [{ type: "USER_INPUT", step_index: 0, content: "fix" }]);
+  const shell = { id: "coding-command", name: "run_command" };
+  runToolHook(ws, "PreToolUse", 3, shell);
+  fs.writeFileSync(path.join(ws.cwd, "tracked.js"), "updated");
+  git("-c", "user.name=Sample", "-c", "user.email=sample@example.invalid", "commit", "-am", "Update");
+  fs.writeFileSync(path.join(ws.cwd, "new.js"), "new");
+  runToolHook(ws, "PostToolUse", 4, shell);
+  jsonOutput(runHook(ws, { conversationId: "current", transcriptPath, lastUserInput: "fix" }));
+  const prompt = readTrace(ws).find(event => event.method === "turn/start").params.input[0].text;
+  assert.match(prompt, /tracked\.js/);
+  assert.match(prompt, /new\.js/);
+  assert.doesNotMatch(prompt, /unrelated\.js/);
+});
+
+test("missing, malformed or stale transcripts never trigger a review", (t) => {
+  const ws = makeWorkspace(t);
+  setConfig(ws.cwd, "stopReviewGate", true);
+  runToolHook(ws, "PostToolUse", 2, { name: "write_file", args: { Path: "sample.js" } });
+  const transcriptPath = writeTranscript(ws, [{ type: "USER_INPUT", step_index: 0, content: "earlier" }]);
+  const stop = (file) => jsonOutput(runHook(ws, { conversationId: "current", transcriptPath: file, lastUserInput: "current" }));
+  assert.deepEqual(stop(transcriptPath), {});
+  fs.appendFileSync(transcriptPath, "\n{");
+  assert.deepEqual(stop(transcriptPath), {});
+  assert.deepEqual(stop(path.join(ws.root, "missing")), {});
+  assert.deepEqual(stop(undefined), {});
+  assert.deepEqual(readTrace(ws), []);
 });

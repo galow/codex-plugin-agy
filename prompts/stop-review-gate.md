@@ -1,9 +1,9 @@
 <!-- Modified for the Antigravity port of OpenAI codex-plugin-cc. -->
 <task>
-Run a stop-gate review of the user's request and the current repository.
-Use the request below and inspect the repository to identify direct code changes relevant to it.
-Return ALLOW if you find no direct code changes related to the request. Requests for status, setup, or reporting (such as /codex-status or /codex-setup) should pass when they produce no relevant code changes.
-Review the relevant changes and decide whether they are ready to ship.
+Review the direct edits made in the current Antigravity turn. Scope the review to the files confirmed by the host or its delegated Codex task:
+{{EDITED_FILES}}
+
+Inspect the changes in those files. A file may also contain earlier edits. Only block on a specific change attributable to this turn and relevant to the request. Allow the stop if attribution is uncertain.
 
 {{TASK_CONTEXT}}
 </task>
