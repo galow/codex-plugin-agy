@@ -52,6 +52,20 @@ lines.on("line", async (line) => {
     case "turn/start":
     case "review/start": {
       const turn = { id: "test-turn", status: "completed" };
+      const release = process.env.TEST_CODEX_WRITE_RELEASE;
+      if (release && params.input?.[0]?.text === "Write the fixture file") {
+        while (!fs.existsSync(release)) await delay(20);
+        const file = process.env.TEST_CODEX_WRITE_FILE;
+        fs.writeFileSync(file, "Written by Codex\n");
+        send({
+          method: "item/completed",
+          params: {
+            threadId: params.threadId,
+            turnId: turn.id,
+            item: { type: "fileChange", id: "write", status: "completed", changes: [{ path: file }] }
+          }
+        });
+      }
       send({
         method: "item/completed",
         params: {

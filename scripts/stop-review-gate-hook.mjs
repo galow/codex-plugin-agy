@@ -11,7 +11,7 @@ import { getCodexAvailability } from "./lib/codex.mjs";
 import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
 import { getConfig, listJobs } from "./lib/state.mjs";
 import { filterJobsForCurrentSession, getCurrentSessionId, sortJobsNewestFirst } from "./lib/job-control.mjs";
-import { currentTurnEdits } from "./lib/turn-edits.mjs";
+import { clearToolWindows, takeReviewEdits } from "./lib/turn-edits.mjs";
 import { SESSION_ID_ENV } from "./lib/tracked-jobs.mjs";
 import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
 
@@ -42,15 +42,10 @@ function getHookSessionId(input) {
   return getCurrentSessionId({ sessionId: input.conversationId || input.session_id });
 }
 
-function buildStopReviewPrompt(input, files) {
-  const task = String(input.lastUserInput ?? "").trim();
+function buildStopReviewPrompt(scopes) {
   const template = loadPromptTemplate(ROOT_DIR, "stop-review-gate");
-  const context = task
-    ? ["Task from the user:", task].join("\n")
-    : "";
   return interpolateTemplate(template, {
-    TASK_CONTEXT: context,
-    EDITED_FILES: JSON.stringify(files)
+    REVIEW_SCOPES: JSON.stringify(scopes, null, 2)
   });
 }
 
@@ -93,10 +88,9 @@ function parseStopReviewOutput(rawOutput) {
   };
 }
 
-function runStopReview(cwd, input, files) {
+function runStopReview(cwd, sessionId, scopes) {
   const scriptPath = path.join(SCRIPT_DIR, "codex-companion.mjs");
-  const prompt = buildStopReviewPrompt(input, files);
-  const sessionId = getHookSessionId(input);
+  const prompt = buildStopReviewPrompt(scopes);
   const childEnv = {
     ...process.env,
     ...(sessionId ? { [SESSION_ID_ENV]: sessionId } : {})
@@ -141,20 +135,21 @@ function runStopReview(cwd, input, files) {
 
 async function main() {
   const input = readHookInput();
-  if (
-    !input.cwd ||
-    input.continuationActive ||
-    input.fullyIdle === false ||
-    (input.terminationReason !== undefined && input.terminationReason !== "NO_TOOL_CALL")
-  ) {
+  if (!input.cwd || input.fullyIdle === false) {
     emitDecision({});
     return;
   }
   const cwd = input.cwd;
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   const config = getConfig(workspaceRoot);
+  const sessionId = getHookSessionId(input);
+  if (config.stopReviewGate) clearToolWindows(workspaceRoot, sessionId);
+  if (input.continuationActive || (input.terminationReason !== undefined && input.terminationReason !== "NO_TOOL_CALL")) {
+    emitDecision({});
+    return;
+  }
 
-  const jobs = sortJobsNewestFirst(filterJobsForCurrentSession(listJobs(workspaceRoot), { sessionId: getHookSessionId(input) }));
+  const jobs = sortJobsNewestFirst(filterJobsForCurrentSession(listJobs(workspaceRoot), { sessionId }));
   const runningJob = jobs.find((job) => job.status === "queued" || job.status === "running");
   const runningTaskNote = runningJob
     ? `Codex task ${runningJob.id} is still running. Check /codex-status and use /codex-cancel ${runningJob.id} if you want to stop it before ending the session.`
@@ -166,8 +161,8 @@ async function main() {
     return;
   }
 
-  const files = await currentTurnEdits(input, workspaceRoot, getHookSessionId(input));
-  if (!files.length) {
+  const scopes = await takeReviewEdits(input, workspaceRoot, sessionId);
+  if (!scopes.length) {
     logNote(runningTaskNote);
     emitDecision({});
     return;
@@ -181,7 +176,7 @@ async function main() {
     return;
   }
 
-  const review = runStopReview(cwd, input, files);
+  const review = runStopReview(cwd, sessionId, scopes);
   if (!review.ok) {
     emitDecision({
       decision: "continue",

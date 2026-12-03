@@ -7,25 +7,27 @@ import readline from "node:readline";
 
 import { readStoredJob } from "./job-control.mjs";
 import { atomicWriteJson, readOptionalJson } from "./fs.mjs";
-import { resolveStateDir } from "./state.mjs";
+import { listJobs, resolveStateDir } from "./state.mjs";
 import { withStateLock } from "./state-lock.mjs";
+
+const EDIT_TOOLS = new Set(["write_file", "edit_file", "write_to_file", "replace_file_content", "multi_replace_file_content"]);
 
 function requestText(text) {
   return (text?.match(/^<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/)?.[1] ?? text ?? "").trim();
 }
 
-async function currentTurn(input) {
+async function readTurns(input) {
   if (!input.transcriptPath) return null;
   const file = input.transcriptPath.replace(/^~(?=[/\\])/, os.homedir());
   const stream = fs.createReadStream(file, { encoding: "utf8" });
   const lines = readline.createInterface({ input: stream, crlfDelay: Infinity });
-  let turn;
+  const turns = [];
   try {
     for await (const line of lines) {
       if (!line.trim()) continue;
       const step = JSON.parse(line);
       if (step.type === "USER_INPUT") {
-        turn = { index: step.step_index, request: requestText(step.content) };
+        turns.push({ index: step.step_index, request: requestText(step.content) });
       }
     }
   } catch {
@@ -34,13 +36,22 @@ async function currentTurn(input) {
     lines.close();
     stream.destroy();
   }
-  if (!Number.isInteger(turn?.index) || (input.lastUserInput && requestText(input.lastUserInput) !== turn.request)) return null;
-  return turn;
+  const latest = turns.at(-1);
+  if (!Number.isInteger(latest?.index) || (input.lastUserInput && requestText(input.lastUserInput) !== latest.request)) return null;
+  return turns;
 }
 
 function relativeFile(root, cwd, name) {
   if (typeof name !== "string" || !name) return null;
-  const file = path.relative(root, path.resolve(cwd, name));
+  const absolute = path.resolve(fs.realpathSync.native(cwd), name);
+  const parent = path.dirname(absolute);
+  let canonicalParent;
+  try { canonicalParent = fs.realpathSync.native(parent); }
+  catch (error) {
+    if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
+    canonicalParent = parent;
+  }
+  const file = path.relative(fs.realpathSync.native(root), path.join(canonicalParent, path.basename(absolute)));
   return file && file !== ".." && !file.startsWith(".." + path.sep) && !path.isAbsolute(file) ? file : null;
 }
 
@@ -93,76 +104,166 @@ async function snapshot(root, stateDir, previous) {
   return { base, files };
 }
 
-function evidenceFile(root, session, suffix) {
+function evidenceFile(stateDir, session, suffix) {
   const key = createHash("sha256").update(session).digest("hex");
-  return path.join(resolveStateDir(root), `review-${key}-${suffix}.json`);
+  return path.join(stateDir, `review-${key}-${suffix}.json`);
+}
+
+function updateToolWindows(stateDir, update) {
+  const file = path.join(stateDir, "review-active-tools.json");
+  return withStateLock(stateDir, () => {
+    const windows = readOptionalJson(file) ?? [];
+    const result = update(windows);
+    if (windows.length) atomicWriteJson(file, windows);
+    else fs.rmSync(file, { force: true });
+    return result;
+  });
+}
+
+function openToolWindow(stateDir, session, id, shell) {
+  updateToolWindows(stateDir, (windows) => {
+    let ambiguous = false;
+    for (const other of windows) {
+      if (other.session === session) continue;
+      other.ambiguous = true;
+      ambiguous = true;
+    }
+    windows.push({ session, id, shell, ambiguous });
+  });
+}
+
+function closeToolWindow(stateDir, session, id, editedFile) {
+  return updateToolWindows(stateDir, (windows) => {
+    if (editedFile) {
+      // A successful edit is evidence even if its PreToolUse was skipped.
+      for (const other of windows) {
+        if (other.session !== session) other.ambiguous = true;
+      }
+    }
+    const index = windows.findIndex((window) => window.session === session && window.id === id);
+    return index < 0 ? null : windows.splice(index, 1)[0];
+  });
+}
+
+export function clearToolWindows(workspace, session) {
+  if (!session) return;
+  const stateDir = resolveStateDir(workspace);
+  updateToolWindows(stateDir, (windows) => {
+    for (let index = windows.length - 1; index >= 0; index--) {
+      const window = windows[index];
+      if (window.session !== session) continue;
+      if (window.shell) fs.rmSync(evidenceFile(stateDir, session, window.id), { force: true });
+      windows.splice(index, 1);
+    }
+  });
+}
+
+function isWriteTask(job) {
+  return job?.jobClass === "task" && job.write;
+}
+
+function isActive(job) {
+  return job.status === "queued" || job.status === "running";
+}
+
+async function commandEdits(input, root, stateDir, session, id) {
+  const file = evidenceFile(stateDir, session, id);
+  if (input.hookEventName === "PreToolUse") {
+    openToolWindow(stateDir, session, id, true);
+    const jobs = listJobs(root).filter(isWriteTask);
+    let tree;
+    try { tree = await snapshot(root, stateDir); }
+    catch { tree = null; } // Codex tasks can also run outside a Git repository.
+    atomicWriteJson(file, { tree, jobIds: jobs.map((job) => job.id), activeWrite: jobs.some(isActive) });
+    return [];
+  }
+
+  let before;
+  let after;
+  let window;
+  try {
+    before = readOptionalJson(file);
+    if (before?.tree && !before.activeWrite) {
+      try { after = await snapshot(root, stateDir, before.tree); }
+      catch { after = null; }
+    }
+  } finally {
+    window = closeToolWindow(stateDir, session, id);
+    fs.rmSync(file, { force: true });
+  }
+  if (!before) return [];
+
+  const existing = new Set(before.jobIds);
+  const newJobs = listJobs(root).filter((job) => isWriteTask(job) && !existing.has(job.id));
+  const edits = newJobs.filter((job) => job.sessionId === session).map((job) => ({
+    index: input.stepIdx, files: [], jobIds: [job.id], deferred: isActive(job), request: requestText(input.lastUserInput)
+  }));
+  // Only isolated shell windows can serve as evidence for a workspace diff.
+  if (after && window && !window.ambiguous && newJobs.every((job) => job.sessionId === session && !isActive(job))) {
+    const names = new Set([...Object.keys(before.tree.files), ...Object.keys(after.files)]);
+    const files = [...names].filter((name) => before.tree.files[name]?.hash !== after.files[name]?.hash);
+    if (files.length) edits.push({ index: input.stepIdx, files, jobIds: [], deferred: false });
+  }
+  return edits;
 }
 
 export async function trackToolEdits(input, root, session) {
   const tool = input.toolCall;
   if (!session || !Number.isInteger(input.stepIdx) || !tool) return;
-  const names = new Set();
-  let jobIds = [];
-  if (tool.name === "run_command" && tool.id) {
-    const id = createHash("sha256").update(tool.id).digest("hex");
-    const file = evidenceFile(root, session, id);
-    const stateDir = fs.realpathSync.native(path.dirname(file));
-    const jobsDir = path.join(stateDir, "jobs");
-    const listIds = () => fs.existsSync(jobsDir)
-      ? fs.readdirSync(jobsDir).filter(name => name.endsWith(".json")).map(name => name.slice(0, -5))
-      : [];
-    if (input.hookEventName === "PreToolUse") {
-      let tree;
-      try { tree = await snapshot(root, stateDir); }
-      catch { tree = null; } // Codex tasks can also run outside a Git repository.
-      atomicWriteJson(file, { tree, jobIds: listIds() });
+  const stateDir = fs.realpathSync.native(resolveStateDir(root));
+  const id = typeof tool.id === "string" && tool.id ? createHash("sha256").update(tool.id).digest("hex") : null;
+  const pre = input.hookEventName === "PreToolUse";
+  let edits = [];
+  if (tool.name === "run_command" && id) {
+    edits = await commandEdits(input, root, stateDir, session, id);
+  } else if (EDIT_TOOLS.has(tool.name)) {
+    if (pre) {
+      if (id) openToolWindow(stateDir, session, id, false);
       return;
     }
-    const before = readOptionalJson(file);
-    if (!before) return;
-    try {
-      const existing = new Set(before.jobIds);
-      jobIds = listIds().filter(id => !existing.has(id));
-      if (before.tree) {
-        const after = await snapshot(root, stateDir, before.tree);
-        for (const name of new Set([...Object.keys(before.tree.files), ...Object.keys(after.files)])) {
-          if (before.tree.files[name]?.hash !== after.files[name]?.hash) names.add(name);
-        }
-      }
-    } finally {
-      fs.rmSync(file, { force: true });
-    }
-  } else if (!input.error && ["write_file", "edit_file", "write_to_file", "replace_file_content", "multi_replace_file_content"].includes(tool.name)) {
-    const file = relativeFile(root, input.cwd, tool.args?.Path ?? tool.args?.TargetFile);
-    if (file) names.add(file);
+    const editedFile = !input.error && relativeFile(root, input.cwd, tool.args?.Path ?? tool.args?.TargetFile);
+    closeToolWindow(stateDir, session, id, editedFile);
+    if (editedFile) edits.push({ index: input.stepIdx, files: [editedFile], jobIds: [] });
   }
-  if (!names.size && !jobIds.length) return;
-  const file = evidenceFile(root, session, "edits");
-  withStateLock(path.dirname(file), () => {
-    const edits = readOptionalJson(file) ?? [];
-    edits.push({ index: input.stepIdx, files: [...names], jobIds });
-    atomicWriteJson(file, edits);
-  });
+  if (!edits.length) return;
+  const file = evidenceFile(stateDir, session, "edits");
+  withStateLock(stateDir, () => atomicWriteJson(file, [...(readOptionalJson(file) ?? []), ...edits]));
 }
 
-export async function currentTurnEdits(input, workspace, session) {
+export async function takeReviewEdits(input, workspace, session) {
   if (!session) return [];
-  const turn = await currentTurn(input);
-  if (!turn) return [];
-  const file = evidenceFile(workspace, session, "edits");
-  const current = withStateLock(path.dirname(file), () => {
+  const turns = await readTurns(input);
+  if (!turns) return [];
+  const latest = turns.at(-1);
+  const stateDir = resolveStateDir(workspace);
+  const file = evidenceFile(stateDir, session, "edits");
+  return withStateLock(stateDir, () => {
     const edits = readOptionalJson(file) ?? [];
-    fs.rmSync(file, { force: true });
-    return edits.filter(edit => edit.index > turn.index);
-  });
-  const files = new Set(current.flatMap(edit => edit.files));
-  for (const id of new Set(current.flatMap(edit => edit.jobIds))) {
-    const job = readStoredJob(workspace, id);
-    if (job?.sessionId !== session || !job.write || job.jobClass !== "task") continue;
-    for (const name of job.result?.touchedFiles ?? []) {
-      const relative = relativeFile(workspace, workspace, name);
-      if (relative) files.add(relative);
+    const pending = [];
+    const scopes = new Map();
+    const addFiles = (request, files) => {
+      if (!files.length) return;
+      const scope = scopes.get(request) ?? new Set();
+      for (const name of files) scope.add(name);
+      scopes.set(request, scope);
+    };
+    for (const edit of edits) {
+      const current = edit.index > latest.index;
+      if (current) addFiles(latest.request, edit.files);
+      for (const id of edit.jobIds) {
+        const job = readStoredJob(workspace, id);
+        if (!isWriteTask(job) || job.sessionId !== session) continue;
+        const request = edit.request || turns.findLast((turn) => turn.index < edit.index)?.request || job.request?.prompt || "";
+        if (isActive(job)) {
+          pending.push({ index: edit.index, files: [], jobIds: [id], deferred: true, request });
+        } else if (current || edit.deferred) {
+          const files = (job.result?.touchedFiles ?? []).map((name) => relativeFile(workspace, workspace, name)).filter(Boolean);
+          addFiles(request, files);
+        }
+      }
     }
-  }
-  return [...files].sort();
+    if (pending.length) atomicWriteJson(file, pending);
+    else fs.rmSync(file, { force: true });
+    return [...scopes].map(([request, files]) => ({ request, files: [...files].sort() }));
+  });
 }

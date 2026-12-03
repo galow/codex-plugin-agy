@@ -2,6 +2,6 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "codex",
   "displayName": "Codex Companion for Antigravity",
-  "version": "1.0.6",
+  "version": "1.0.7",
   "description": "Delegate coding and tests to Codex, review Git changes, and manage Codex jobs in Antigravity."
 }

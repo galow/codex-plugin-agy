@@ -1,11 +1,9 @@
 <!-- Modified for the Antigravity port of OpenAI codex-plugin-cc. -->
 <task>
-Review the direct edits made in the current Antigravity turn. Scope the review to the files confirmed by the host or its delegated Codex task:
-{{EDITED_FILES}}
+Review the Antigravity edits in these scopes. Each scope lists the user's request and the files associated with it. A completed background task may belong to an earlier request.
+{{REVIEW_SCOPES}}
 
-Inspect the changes in those files. A file may also contain earlier edits. Only block on a specific change attributable to this turn and relevant to the request. Allow the stop if attribution is uncertain.
-
-{{TASK_CONTEXT}}
+Inspect the changes in those files. A file may also contain changes from earlier turns or concurrent sessions. Only block on a specific change attributable to the listed request. Allow the stop if attribution is uncertain.
 </task>
 
 <compact_output_contract>
