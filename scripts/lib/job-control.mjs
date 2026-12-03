@@ -14,13 +14,14 @@ export function sortJobsNewestFirst(jobs) {
 }
 
 export function getCurrentSessionId(options = {}) {
-  return options.sessionId ?? options.env?.[SESSION_ID_ENV] ?? process.env[SESSION_ID_ENV] ?? null;
+  const env = options.env ?? process.env;
+  return options.sessionId?.trim() || env[SESSION_ID_ENV]?.trim() || env.ANTIGRAVITY_CONVERSATION_ID?.trim() || null;
 }
 
-export function filterJobsForCurrentSession(jobs, options = {}) {
+export function filterJobsForCurrentSession(jobs, options = {}, reference = "") {
   const sessionId = getCurrentSessionId(options);
   if (!sessionId) {
-    return jobs;
+    return jobs.filter((job) => !job.sessionId && job.id === reference);
   }
   return jobs.filter((job) => job.sessionId === sessionId);
 }
@@ -242,7 +243,7 @@ export function buildStatusSnapshot(cwd, options = {}) {
 
 export function buildSingleJobSnapshot(cwd, reference, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const jobs = sortJobsNewestFirst(filterJobsForCurrentSession(listJobs(workspaceRoot), options));
+  const jobs = sortJobsNewestFirst(filterJobsForCurrentSession(listJobs(workspaceRoot), options, reference));
   const selected = matchJobReference(jobs, reference);
   if (!selected) {
     throw new Error(`No job found for "${reference}". Run /codex-status to inspect known jobs.`);
@@ -256,7 +257,7 @@ export function buildSingleJobSnapshot(cwd, reference, options = {}) {
 
 export function resolveResultJob(cwd, reference, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const jobs = sortJobsNewestFirst(filterJobsForCurrentSession(listJobs(workspaceRoot), options));
+  const jobs = sortJobsNewestFirst(filterJobsForCurrentSession(listJobs(workspaceRoot), options, reference));
   const selected = matchJobReference(jobs, reference, (job) =>
     ["completed", "failed", "cancelled"].includes(job.status)
   );
@@ -279,7 +280,7 @@ export function resolveResultJob(cwd, reference, options = {}) {
 
 export function resolveCancelableJob(cwd, reference, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const jobs = sortJobsNewestFirst(filterJobsForCurrentSession(listJobs(workspaceRoot), options));
+  const jobs = sortJobsNewestFirst(filterJobsForCurrentSession(listJobs(workspaceRoot), options, reference));
   const activeJobs = jobs.filter((job) => job.status === "queued" || job.status === "running");
 
   if (reference) {

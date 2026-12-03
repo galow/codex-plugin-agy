@@ -35,6 +35,7 @@ export function makeWorkspace(t) {
     PATH: [bin, path.dirname(process.execPath), process.env.PATH].join(path.delimiter),
     TEST_CODEX_TRACE: trace
   };
+  delete env.ANTIGRAVITY_CONVERSATION_ID;
   delete env.CODEX_COMPANION_SESSION_ID;
   delete env.CODEX_COMPANION_APP_SERVER_ENDPOINT;
   delete env.CODEX_COMPANION_BROKER_IDLE_TIMEOUT_MS;

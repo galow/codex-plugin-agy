@@ -1,9 +1,10 @@
 // Modified for the Antigravity port of OpenAI codex-plugin-cc.
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { withStateLock } from "./state-lock.mjs";
 import { resolveWorkspaceRoot } from "./workspace.mjs";
 
 const STATE_VERSION = 1;
@@ -73,15 +74,16 @@ export function loadState(cwd) {
       },
       jobs: Array.isArray(parsed.jobs) ? parsed.jobs : []
     };
-  } catch {
-    return defaultState();
+  } catch (error) {
+    if (error.code === "ENOENT") return defaultState();
+    throw new Error(`Cannot read Codex job state at ${stateFile}.`, { cause: error });
   }
 }
 
 function pruneJobs(jobs) {
-  return [...jobs]
-    .sort((left, right) => String(right.updatedAt ?? "").localeCompare(String(left.updatedAt ?? "")))
-    .slice(0, MAX_JOBS);
+  const sorted = [...jobs]
+    .sort((left, right) => String(right.updatedAt ?? "").localeCompare(String(left.updatedAt ?? "")));
+  return sorted.filter((job, index) => index < MAX_JOBS || job.status === "queued" || job.status === "running");
 }
 
 function removeFileIfExists(filePath) {
@@ -90,8 +92,17 @@ function removeFileIfExists(filePath) {
   }
 }
 
-export function saveState(cwd, state) {
-  const previousJobs = loadState(cwd).jobs;
+function atomicWriteJson(file, value) {
+  const temp = file + "." + randomUUID() + ".tmp";
+  try {
+    fs.writeFileSync(temp, JSON.stringify(value, null, 2) + "\n", { mode: 0o600 });
+    fs.renameSync(temp, file);
+  } finally {
+    fs.rmSync(temp, { force: true });
+  }
+}
+
+function commitState(cwd, state, previousJobs) {
   ensureStateDir(cwd);
   const nextJobs = pruneJobs(state.jobs ?? []);
   const nextState = {
@@ -103,6 +114,7 @@ export function saveState(cwd, state) {
     jobs: nextJobs
   };
 
+  atomicWriteJson(resolveStateFile(cwd), nextState);
   const retainedIds = new Set(nextJobs.map((job) => job.id));
   for (const job of previousJobs) {
     if (retainedIds.has(job.id)) {
@@ -112,14 +124,20 @@ export function saveState(cwd, state) {
     removeFileIfExists(job.logFile);
   }
 
-  fs.writeFileSync(resolveStateFile(cwd), `${JSON.stringify(nextState, null, 2)}\n`, "utf8");
   return nextState;
 }
 
 export function updateState(cwd, mutate) {
-  const state = loadState(cwd);
-  mutate(state);
-  return saveState(cwd, state);
+  return withStateLock(resolveStateDir(cwd), () => {
+    const state = loadState(cwd);
+    const previousJobs = [...state.jobs];
+    mutate(state);
+    return commitState(cwd, state, previousJobs);
+  });
+}
+
+export function saveState(cwd, state) {
+  return withStateLock(resolveStateDir(cwd), () => commitState(cwd, state, loadState(cwd).jobs));
 }
 
 export function generateJobId(prefix = "job") {
@@ -127,24 +145,28 @@ export function generateJobId(prefix = "job") {
   return `${prefix}-${Date.now().toString(36)}-${random}`;
 }
 
-export function upsertJob(cwd, jobPatch) {
-  return updateState(cwd, (state) => {
+// Commit the full job before publishing its summary, under the repository lock.
+// A worker or cancellation may win the race between reading and updating a job.
+export function transitionJob(cwd, id, change) {
+  let next = null;
+  updateState(cwd, (state) => {
+    const index = state.jobs.findIndex((job) => job.id === id);
+    const file = resolveJobFile(cwd, id);
+    const previous = fs.existsSync(file) ? readJobFile(file) : state.jobs[index];
+    const patch = change(previous);
+    if (!patch) return;
     const timestamp = nowIso();
-    const existingIndex = state.jobs.findIndex((job) => job.id === jobPatch.id);
-    if (existingIndex === -1) {
-      state.jobs.unshift({
-        createdAt: timestamp,
-        updatedAt: timestamp,
-        ...jobPatch
-      });
-      return;
-    }
-    state.jobs[existingIndex] = {
-      ...state.jobs[existingIndex],
-      ...jobPatch,
-      updatedAt: timestamp
-    };
+    next = { createdAt: timestamp, ...previous, ...patch, id, updatedAt: timestamp };
+    atomicWriteJson(file, next);
+    const { request, rendered, result, ...summary } = next;
+    if (index === -1) state.jobs.unshift(summary);
+    else state.jobs[index] = summary;
   });
+  return next;
+}
+
+export function upsertJob(cwd, patch) {
+  return transitionJob(cwd, patch.id, () => patch);
 }
 
 export function listJobs(cwd) {
@@ -167,7 +189,7 @@ export function getConfig(cwd) {
 export function writeJobFile(cwd, jobId, payload) {
   ensureStateDir(cwd);
   const jobFile = resolveJobFile(cwd, jobId);
-  fs.writeFileSync(jobFile, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+  atomicWriteJson(jobFile, payload);
   return jobFile;
 }
 

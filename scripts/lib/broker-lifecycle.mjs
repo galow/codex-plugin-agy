@@ -6,6 +6,7 @@ import process from "node:process";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createBrokerEndpoint, parseBrokerEndpoint } from "./broker-endpoint.mjs";
+import { tryDirectoryLock } from "./state-lock.mjs";
 import { resolveStateDir } from "./state.mjs";
 
 export const PID_FILE_ENV = "CODEX_COMPANION_APP_SERVER_PID_FILE";
@@ -56,7 +57,8 @@ export async function sendBrokerShutdown(endpoint) {
       response += chunk;
     });
     socket.on("error", (error) => {
-      if (error.code === "ENOENT" || error.code === "ECONNREFUSED") {
+      const code = /** @type {NodeJS.ErrnoException} */ (error).code;
+      if (code === "ENOENT" || code === "ECONNREFUSED") {
         resolve(false);
       } else {
         reject(error);
@@ -137,10 +139,22 @@ async function isBrokerEndpointReady(endpoint) {
 }
 
 export async function ensureBrokerSession(cwd, options = {}) {
-  const existing = loadBrokerSession(cwd);
-  if (existing && (await isBrokerEndpointReady(existing.endpoint))) {
-    return existing;
+  const cached = loadBrokerSession(cwd);
+  if (cached && await isBrokerEndpointReady(cached.endpoint)) return cached;
+  // Only the lock holder publishes a new shared broker. Concurrent clients
+  // can start their dedicated App Server immediately.
+  const release = tryDirectoryLock(resolveStateDir(cwd), ".broker-start-lock");
+  if (!release) return null;
+  try {
+    return await startBrokerSession(cwd, options);
+  } finally {
+    release();
   }
+}
+
+async function startBrokerSession(cwd, options) {
+  const existing = loadBrokerSession(cwd);
+  if (existing && await isBrokerEndpointReady(existing.endpoint)) return existing;
 
   if (existing) {
     teardownBrokerSession({

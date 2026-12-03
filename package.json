@@ -5,6 +5,13 @@
     "node": ">=18.18.0"
   },
   "scripts": {
-    "test": "node --test tests/*.test.mjs"
+    "test": "node --test tests/*.test.mjs",
+    "prebuild": "codex app-server generate-ts --experimental --out .generated/app-server-types",
+    "build": "tsc -p tsconfig.app-server.json"
+  },
+  "name": "codex-companion-antigravity",
+  "devDependencies": {
+    "@types/node": "^25.5.0",
+    "typescript": "^6.0.2"
   }
 }

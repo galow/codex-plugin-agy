@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Modified for the Antigravity port of OpenAI codex-plugin-cc.
 
+import { once } from "node:events";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -12,7 +13,6 @@ import { clearBrokerSession, loadBrokerSession, sendBrokerShutdown, teardownBrok
 import {
     buildPersistentTaskThreadName,
     DEFAULT_CONTINUE_PROMPT,
-    findLatestTaskThread,
     getCodexAuthStatus,
     getCodexAvailability,
     getSessionRuntimeStatus,
@@ -31,8 +31,7 @@ import {
   getConfig,
   listJobs,
   setConfig,
-  upsertJob,
-  writeJobFile
+  transitionJob
 } from "./lib/state.mjs";
 import {
   buildSingleJobSnapshot,
@@ -54,6 +53,7 @@ import {
   runTrackedJob,
   SESSION_ID_ENV
 } from "./lib/tracked-jobs.mjs";
+import { transferSession } from "./lib/session-transfer.mjs";
 import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
 import {
   renderNativeReviewResult,
@@ -72,7 +72,7 @@ const DEFAULT_STATUS_WAIT_TIMEOUT_MS = 240000;
 const DEFAULT_STATUS_POLL_INTERVAL_MS = 2000;
 const VALID_REASONING_EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh"]);
 const MODEL_ALIASES = new Map([["spark", "gpt-5.3-codex-spark"]]);
-const STOP_REVIEW_TASK_MARKER = "Run a stop-gate review of the user's request and the current repository.";
+const STOP_REVIEW_TITLE = "Codex Stop Gate Review";
 
 function printUsage() {
   console.log(
@@ -86,9 +86,10 @@ function printUsage() {
       "  node scripts/codex-companion.mjs result [job-id] [--json]",
       "  node scripts/codex-companion.mjs cancel [job-id] [--json]",
       "  node scripts/codex-companion.mjs task-resume-candidate [--json]",
+      "  node scripts/codex-companion.mjs transfer [--session-id <id>|--source <transcript.jsonl>] [--json]",
       "  node scripts/codex-companion.mjs shutdown [--cwd <path>] [--json]",
       "",
-      "Job commands and setup accept --session-id <id> (defaults to CODEX_COMPANION_SESSION_ID)."
+      "Job commands and setup accept --session-id <id> (or CODEX_COMPANION_SESSION_ID / ANTIGRAVITY_CONVERSATION_ID)."
     ].join("\n")
   );
 }
@@ -143,8 +144,8 @@ function normalizeArgv(argv) {
   return argv;
 }
 
-function parseCommandInput(argv, config = {}) {
-  return parseArgs(normalizeArgv(argv), {
+function parseCommandInput(argv, config = {}, { literal = false } = {}) {
+  return parseArgs(literal ? argv : normalizeArgv(argv), {
     ...config,
     valueOptions: [...(config.valueOptions ?? []), "session-id"],
     aliasMap: {
@@ -298,11 +299,16 @@ function isActiveJobStatus(status) {
   return status === "queued" || status === "running";
 }
 
+function isUserTask(job) {
+  // Older releases stored automatic stop reviews as ordinary tasks.
+  return job.jobClass === "task" && job.title !== STOP_REVIEW_TITLE;
+}
+
 function findLatestResumableTaskJob(jobs) {
   return (
     jobs.find(
       (job) =>
-        job.jobClass === "task" &&
+        isUserTask(job) &&
         job.threadId &&
         job.status !== "queued" &&
         job.status !== "running"
@@ -328,12 +334,11 @@ async function waitForSingleJobSnapshot(cwd, reference, options = {}) {
   };
 }
 
-async function resolveLatestTrackedTaskThread(cwd, options = {}) {
+function resolveLatestTrackedTaskThread(cwd, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const sessionId = getCurrentSessionId(options);
   const jobs = sortJobsNewestFirst(listJobs(workspaceRoot)).filter((job) => job.id !== options.excludeJobId);
   const visibleJobs = filterJobsForCurrentSession(jobs, options);
-  const activeTask = visibleJobs.find((job) => job.jobClass === "task" && (job.status === "queued" || job.status === "running"));
+  const activeTask = visibleJobs.find((job) => isUserTask(job) && (job.status === "queued" || job.status === "running"));
   if (activeTask) {
     throw new Error(`Task ${activeTask.id} is still running. Use /codex-status before continuing it.`);
   }
@@ -343,11 +348,7 @@ async function resolveLatestTrackedTaskThread(cwd, options = {}) {
     return { id: trackedTask.threadId };
   }
 
-  if (sessionId) {
-    return null;
-  }
-
-  return findLatestTaskThread(workspaceRoot);
+  return null;
 }
 
 async function executeReviewRun(request) {
@@ -459,12 +460,13 @@ async function executeTaskRun(request) {
 
   const taskMetadata = buildTaskRunMetadata({
     prompt: request.prompt,
-    resumeLast: request.resumeLast
+    resumeLast: request.resumeLast,
+    stopReview: request.stopReview
   });
 
   let resumeThreadId = null;
   if (request.resumeLast) {
-    const latestThread = await resolveLatestTrackedTaskThread(workspaceRoot, {
+    const latestThread = resolveLatestTrackedTaskThread(workspaceRoot, {
       excludeJobId: request.jobId,
       sessionId: request.sessionId
     });
@@ -486,8 +488,8 @@ async function executeTaskRun(request) {
     effort: request.effort,
     sandbox: request.write ? "workspace-write" : "read-only",
     onProgress: request.onProgress,
-    persistThread: true,
-    threadName: resumeThreadId ? null : buildPersistentTaskThreadName(request.prompt || DEFAULT_CONTINUE_PROMPT)
+    persistThread: !request.stopReview,
+    threadName: resumeThreadId || request.stopReview ? null : buildPersistentTaskThreadName(request.prompt || DEFAULT_CONTINUE_PROMPT)
   });
 
   const rawOutput = typeof result.finalMessage === "string" ? result.finalMessage : "";
@@ -520,7 +522,7 @@ async function executeTaskRun(request) {
     rendered,
     summary: firstMeaningfulLine(rawOutput, firstMeaningfulLine(failureMessage, `${taskMetadata.title} finished.`)),
     jobTitle: taskMetadata.title,
-    jobClass: "task",
+    jobClass: taskMetadata.jobClass ?? "task",
     write: Boolean(request.write)
   };
 }
@@ -533,10 +535,12 @@ function buildReviewJobMetadata(reviewName, target) {
   };
 }
 
-function buildTaskRunMetadata({ prompt, resumeLast = false }) {
-  if (!resumeLast && String(prompt ?? "").includes(STOP_REVIEW_TASK_MARKER)) {
+function buildTaskRunMetadata({ prompt, resumeLast = false, stopReview = false }) {
+  if (stopReview) {
     return {
-      title: "Codex Stop Gate Review",
+      title: STOP_REVIEW_TITLE,
+      jobClass: "review",
+      kind: "stop-review",
       summary: "Stop-gate review of the user's request"
     };
   }
@@ -588,10 +592,10 @@ function createTrackedProgress(job, options = {}) {
 function buildTaskJob(workspaceRoot, taskMetadata, write, sessionId) {
   return createCompanionJob({
     prefix: "task",
-    kind: "task",
+    kind: taskMetadata.kind ?? "task",
     title: taskMetadata.title,
     workspaceRoot,
-    jobClass: "task",
+    jobClass: taskMetadata.jobClass ?? "task",
     summary: taskMetadata.summary,
     write,
     sessionId
@@ -639,21 +643,22 @@ function spawnDetachedTaskWorker(cwd, jobId, sessionId) {
   return child;
 }
 
-function enqueueBackgroundTask(cwd, job, request) {
+async function enqueueBackgroundTask(cwd, job, request) {
   const { logFile } = createTrackedProgress(job);
   appendLogLine(logFile, "Queued for background execution.");
 
-  const child = spawnDetachedTaskWorker(cwd, job.id, job.sessionId);
-  const queuedRecord = {
-    ...job,
-    status: "queued",
-    phase: "queued",
-    pid: child.pid ?? null,
-    logFile,
-    request
-  };
-  writeJobFile(job.workspaceRoot, job.id, queuedRecord);
-  upsertJob(job.workspaceRoot, queuedRecord);
+  transitionJob(job.workspaceRoot, job.id, () => ({
+    ...job, status: "queued", phase: "queued", pid: null, logFile, request
+  }));
+  try {
+    const child = spawnDetachedTaskWorker(cwd, job.id, job.sessionId);
+    await once(child, "spawn");
+  } catch (error) {
+    transitionJob(job.workspaceRoot, job.id, (previous) => previous?.status === "queued" ? {
+      status: "failed", phase: "failed", completedAt: nowIso(), errorMessage: error.message
+    } : null);
+    throw error;
+  }
 
   return {
     payload: {
@@ -693,7 +698,7 @@ async function handleReviewCommand(argv, config) {
     workspaceRoot,
     jobClass: "review",
     summary: metadata.summary,
-    sessionId: options["session-id"]
+    sessionId: getCurrentSessionId({ sessionId: options["session-id"] })
   });
   await runForegroundCommand(
     job,
@@ -718,14 +723,14 @@ async function handleReview(argv) {
   });
 }
 
-async function handleTask(argv) {
+async function handleTask(argv, stopReview = false) {
   const { options, positionals } = parseCommandInput(argv, {
     valueOptions: ["model", "effort", "cwd", "prompt-file"],
     booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "background"],
     aliasMap: {
       m: "model"
     }
-  });
+  }, { literal: true });
 
   const cwd = resolveCommandCwd(options);
   const workspaceRoot = resolveCommandWorkspace(options);
@@ -740,9 +745,13 @@ async function handleTask(argv) {
   }
   const write = Boolean(options.write);
   const sessionId = getCurrentSessionId({ sessionId: options["session-id"] });
+  if (resumeLast && !sessionId) {
+    throw new Error("A session ID is required for --resume. Pass --session-id or resume the Codex thread directly.");
+  }
   const taskMetadata = buildTaskRunMetadata({
     prompt,
-    resumeLast
+    resumeLast,
+    stopReview
   });
 
   if (options.background) {
@@ -759,7 +768,7 @@ async function handleTask(argv) {
       resumeLast,
       jobId: job.id
     };
-    const { payload } = enqueueBackgroundTask(cwd, job, request);
+    const { payload } = await enqueueBackgroundTask(cwd, job, request);
     outputCommandResult(payload, renderQueuedTaskLaunch(payload), options.json);
     return;
   }
@@ -777,6 +786,7 @@ async function handleTask(argv) {
         resumeLast,
         jobId: job.id,
         sessionId,
+        stopReview,
         onProgress: progress
       }),
     { json: options.json }
@@ -919,9 +929,15 @@ async function handleCancel(argv) {
   const cwd = resolveCommandCwd(options);
   const reference = positionals[0] ?? "";
   const { workspaceRoot, job } = resolveCancelableJob(cwd, reference, { sessionId: options["session-id"] });
-  const existing = readStoredJob(workspaceRoot, job.id) ?? {};
-  const threadId = existing.threadId ?? job.threadId ?? null;
-  const turnId = existing.turnId ?? job.turnId ?? null;
+  let running;
+  const nextJob = transitionJob(workspaceRoot, job.id, (previous) => {
+    if (!previous || !isActiveJobStatus(previous.status)) return null;
+    running = previous;
+    const completedAt = nowIso();
+    return { status: "cancelled", phase: "cancelled", pid: null, cancelledAt: completedAt, completedAt, errorMessage: "Cancelled by user." };
+  });
+  if (!nextJob) throw new Error(`Job ${job.id} is already finished.`);
+  const { threadId, turnId } = running;
 
   const interrupt = await interruptAppServerTurn(cwd, { threadId, turnId });
   if (interrupt.attempted) {
@@ -933,32 +949,8 @@ async function handleCancel(argv) {
     );
   }
 
-  terminateProcessTree(job.pid ?? Number.NaN);
+  terminateProcessTree(running.pid ?? Number.NaN);
   appendLogLine(job.logFile, "Cancelled by user.");
-
-  const completedAt = nowIso();
-  const nextJob = {
-    ...job,
-    status: "cancelled",
-    phase: "cancelled",
-    pid: null,
-    completedAt,
-    errorMessage: "Cancelled by user."
-  };
-
-  writeJobFile(workspaceRoot, job.id, {
-    ...existing,
-    ...nextJob,
-    cancelledAt: completedAt
-  });
-  upsertJob(workspaceRoot, {
-    id: job.id,
-    status: "cancelled",
-    phase: "cancelled",
-    pid: null,
-    errorMessage: "Cancelled by user.",
-    completedAt
-  });
 
   const payload = {
     jobId: job.id,
@@ -1012,6 +1004,9 @@ async function main() {
     case "task":
       await handleTask(argv);
       break;
+    case "stop-review":
+      await handleTask(argv, true);
+      break;
     case "task-worker":
       await handleTaskWorker(argv);
       break;
@@ -1027,6 +1022,12 @@ async function main() {
     case "cancel":
       await handleCancel(argv);
       break;
+    case "transfer": {
+      const { options } = parseCommandInput(argv, { valueOptions: ["cwd", "source"], booleanOptions: ["json"] });
+      const result = await transferSession(resolveCommandCwd(options), options.source, getCurrentSessionId({ sessionId: options["session-id"] }));
+      outputCommandResult(result, `Copied ${result.messages} messages. Resume with: ${result.resumeCommand}\n`, options.json);
+      break;
+    }
     case "shutdown":
       await handleShutdown(argv);
       break;

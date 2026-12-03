@@ -8,5 +8,13 @@
         "timeout": 910
       }
     ]
+  },
+  "codex-session": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./scripts/session-start-hook.mjs"
+      }
+    ]
   }
 }
