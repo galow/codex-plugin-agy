@@ -11,7 +11,7 @@ import { getCodexAvailability } from "./lib/codex.mjs";
 import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
 import { getConfig, isActiveJob, listJobs } from "./lib/state.mjs";
 import { filterJobsForCurrentSession, getCurrentSessionId, sortJobsNewestFirst } from "./lib/job-control.mjs";
-import { acknowledgeReviewEdits, clearToolWindows, collectReviewEdits, tryReviewLock } from "./lib/turn-edits.mjs";
+import { acknowledgeReviewEdits, collectReviewEdits, tryReviewLock } from "./lib/turn-edits.mjs";
 import { SESSION_ID_ENV } from "./lib/tracked-jobs.mjs";
 import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
 
@@ -144,7 +144,6 @@ async function main() {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   const config = getConfig(workspaceRoot);
   const sessionId = getHookSessionId(input);
-  if (config.stopReviewGate) clearToolWindows(workspaceRoot, sessionId);
   if (input.continuationActive || (input.terminationReason !== undefined && input.terminationReason !== "NO_TOOL_CALL")) {
     emitDecision({});
     return;

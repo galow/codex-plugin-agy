@@ -26,11 +26,11 @@ agy plugin install "$PWD"
 - 按返回的任务 ID 使用 `/codex-status <job-id>`、`/codex-result <job-id>` 或 `/codex-cancel <job-id>`。
 - `/codex-review` 和 `/codex-adversarial-review` 执行只读代码审查。
 - `/codex-transfer` 将当前 Antigravity 聊天中的用户和助手文本导入一个新的本地 Codex 会话。历史轮次可在 Codex 中查看，也可用返回的 `codex resume <thread-id>` 继续。使用 `/codex-transfer --source <transcript.jsonl>` 可指定其他 Antigravity 聊天记录。移交范围为文本消息，需要支持会话导入的 Codex CLI。
-- 自动审查默认关闭。运行 `/codex-setup --enable-review-gate` 后，插件会收集编辑工具成功写入的文件、可归属的 Git 快照差异，以及 Codex 写入任务报告的文件。后台任务完成后，同一会话的下一次正常 Stop 会审查这些修改。插件优先使用该任务对应的聊天请求，缺少关联时使用交给 Codex 的任务正文。并行写入导致归属不明时，插件跳过相关 Git 快照。审查暂时失败时保留待审记录，每轮最多要求继续一次。
+- 自动审查默认关闭。运行 `/codex-setup --enable-review-gate` 后，插件会在同一会话的正常 Stop 时审查成功的 Antigravity 编辑工具记录和 Codex 写入任务报告的文件。编辑工具记录关联发起编辑的聊天请求，Codex 报告关联派发时的任务正文。Stop 跳过或审查暂时失败时，保留待审记录。只通过 shell 写入且未出现在 Codex 报告中的改动，可用 `/codex-review` 手动审查。
 
 Antigravity 的外层终端沙箱可能阻止 Codex 访问本机认证、状态目录或网络。出现这种情况时，使用 Antigravity 对该次调用提供的批准选项。
 
-任务记录按仓库和本机用户区分。macOS 和 Linux 默认使用系统临时目录中的 `antigravity-codex-companion-<uid>` 私有目录，Windows 使用当前用户的临时目录。升级时会继续使用归当前用户所有且权限安全的旧仓库目录，保留任务和日志路径。也可以通过 `CODEX_COMPANION_DATA` 指定持久目录。同一个任务的派发、查询和取消需使用同一个仓库与状态目录。
+任务记录按仓库和本机用户区分。macOS 和 Linux 默认使用系统临时目录中的 `antigravity-codex-companion-<uid>` 私有目录，Windows 使用当前用户的临时目录。升级时会继续使用归当前用户所有且权限安全的旧仓库目录，保留任务和日志路径。也可以通过 `CODEX_COMPANION_DATA` 指定持久目录，相对路径以目标仓库根目录为基准。同一个任务的派发、查询和取消需使用同一个仓库与状态目录。
 
 插件在会话开始时提供当前聊天 ID。命令按 `--session-id`、`CODEX_COMPANION_SESSION_ID`、`ANTIGRAVITY_CONVERSATION_ID` 的顺序选取会话。单独运行脚本时，可为同一组命令指定同一个会话 ID。没有会话 ID 时，新任务仍可执行；查询或取消这类任务需提供完整任务 ID，自动续跑只对已标识的会话开放。自动 Stop 审查不会成为续跑候选。
 

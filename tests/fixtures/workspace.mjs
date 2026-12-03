@@ -95,11 +95,10 @@ export function writeTranscript(workspace, steps) {
   return file;
 }
 
-export function runToolHook(workspace, hookEventName, stepIdx, toolCall, extra = {}) {
+export function runToolHook(workspace, stepIdx, toolCall, extra = {}) {
   const script = fileURLToPath(new URL("../../scripts/review-tool-hook.mjs", import.meta.url));
-  const pre = hookEventName === "PreToolUse";
-  const input = { cwd: workspace.cwd, conversationId: "current", hookEventName, stepIdx, toolCall, ...extra };
-  const result = runScript(workspace, script, [pre ? "pre" : "post"], { input: JSON.stringify(input) });
+  const input = { cwd: workspace.cwd, conversationId: "current", hookEventName: "PostToolUse", stepIdx, toolCall, ...extra };
+  const result = runScript(workspace, script, [], { input: JSON.stringify(input) });
   assert.equal(result.stderr, "");
-  assert.deepEqual(jsonOutput(result), pre ? { decision: "allow" } : {});
+  assert.deepEqual(jsonOutput(result), {});
 }

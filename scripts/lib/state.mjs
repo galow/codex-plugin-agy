@@ -36,7 +36,7 @@ export function resolveStateDir(cwd) {
   const hash = createHash("sha256").update(canonical).digest("hex").slice(0, 16);
   const name = `${slug}-${hash}`;
   const custom = process.env.CODEX_COMPANION_DATA;
-  if (custom) return ensurePrivateDirectory(path.join(custom, "state", name));
+  if (custom) return ensurePrivateDirectory(path.resolve(workspace, custom, "state", name));
 
   const uid = process.getuid?.();
   const legacyRoot = path.join(os.tmpdir(), "antigravity-codex-companion");

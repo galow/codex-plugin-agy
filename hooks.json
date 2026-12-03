@@ -8,24 +8,13 @@
         "timeout": 910
       }
     ],
-    "PreToolUse": [
-      {
-        "matcher": "^(run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content)$",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node ./scripts/review-tool-hook.mjs pre"
-          }
-        ]
-      }
-    ],
     "PostToolUse": [
       {
-        "matcher": "^(run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content)$",
+        "matcher": "^(write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content)$",
         "hooks": [
           {
             "type": "command",
-            "command": "node ./scripts/review-tool-hook.mjs post"
+            "command": "node ./scripts/review-tool-hook.mjs"
           }
         ]
       }

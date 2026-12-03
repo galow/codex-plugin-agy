@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { listJobs, resolveStateDir, setConfig, upsertJob } from "../scripts/lib/state.mjs";
-import { companionScript, hookScript, jsonOutput, makeWorkspace, readTrace, runCli, runScript, runToolHook, writeTranscript } from "./fixtures/workspace.mjs";
+import { companionScript, hookScript, jsonOutput, makeWorkspace, readTrace, runCli, runScript, writeTranscript } from "./fixtures/workspace.mjs";
 
 const exec = promisify(execFile);
 
@@ -59,11 +59,12 @@ test("stop reviews and legacy stop jobs cannot displace the user thread", (t) =>
   const ws = makeWorkspace(t);
   const session = ["--session-id", "A", "--json"];
   setConfig(ws.cwd, "stopReviewGate", true);
-  const tool = { name: "run_command", id: "delegate" };
-  runToolHook(ws, "PreToolUse", 1, tool, { conversationId: "A" });
-  upsertJob(ws.cwd, { id: "original", title: "Codex Task", jobClass: "task", status: "completed", sessionId: "A", threadId: "original-thread", write: true, result: { touchedFiles: ["source.js"] } });
-  runToolHook(ws, "PostToolUse", 2, tool, { conversationId: "A" });
   const request = "review this change";
+  upsertJob(ws.cwd, {
+    id: "original", title: "Codex Task", jobClass: "task", status: "completed", sessionId: "A",
+    threadId: "original-thread", write: true, reviewRequested: true, request: { prompt: request },
+    result: { touchedFiles: ["source.js"] }
+  });
   const transcriptPath = writeTranscript(ws, [{ type: "USER_INPUT", step_index: 0, created_at: "2026-01-01T00:00:00Z", content: request }]);
   jsonOutput(runScript(ws, hookScript, [], { input: JSON.stringify({ cwd: ws.cwd, conversationId: "A", transcriptPath, lastUserInput: request }) }));
   assert.equal(listJobs(ws.cwd)[0].jobClass, "review");
@@ -97,6 +98,26 @@ test("a queued cancellation cannot be overwritten by a late worker", async (t) =
   assert.match(worker.stderr, /no longer queued/);
   assert.equal(listJobs(ws.cwd)[0].status, "cancelled");
   assert.deepEqual(readTrace(ws), []);
+});
+
+test("a relative state directory is shared by the launcher, worker and commands run from a subdirectory", (t) => {
+  const ws = makeWorkspace(t);
+  execFileSync("git", ["init", "-q"], { cwd: ws.cwd });
+  const subdirectory = path.join(ws.cwd, "nested");
+  fs.mkdirSync(subdirectory);
+  const options = { env: { CODEX_COMPANION_DATA: ".task-data" } };
+  const session = ["--session-id", "A", "--json"];
+  const { jobId } = jsonOutput(runCli(ws, [
+    "task", "--cwd", subdirectory, "--background", ...session, "--", "Test the worker"
+  ], options));
+  const { job } = jsonOutput(runCli({ ...ws, cwd: subdirectory }, [
+    "status", jobId, "--wait", "--timeout-ms", "5000", "--poll-interval-ms", "100", ...session
+  ], options));
+  assert.equal(job.status, "completed", job.errorMessage);
+  const stateRoot = path.join(fs.realpathSync.native(ws.cwd), ".task-data", "state");
+  assert.equal(path.dirname(path.dirname(path.dirname(job.logFile))), stateRoot);
+  assert.equal(jsonOutput(runCli(ws, ["result", jobId, ...session], options)).storedJob.result.rawOutput, "ALLOW: fixture response");
+  jsonOutput(runCli(ws, ["shutdown", "--json"], options));
 });
 
 test("interrupted v1 index writes recover from the complete job record and preserve legacy jobs", (t) => {

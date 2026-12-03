@@ -57,7 +57,6 @@ import {
 } from "./lib/tracked-jobs.mjs";
 import { transferSession } from "./lib/session-transfer.mjs";
 import { withStateLock } from "./lib/state-lock.mjs";
-import { captureTaskEdits } from "./lib/turn-edits.mjs";
 import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
 import {
   renderNativeReviewResult,
@@ -773,8 +772,7 @@ async function handleTask(argv, stopReview = false) {
 
   await runForegroundCommand(
     job,
-    (progress) => captureTaskEdits(job, () =>
-      executeTaskRun({ ...request, onProgress: progress })),
+    (progress) => executeTaskRun({ ...request, onProgress: progress }),
     { json: options.json }
   );
 }
@@ -816,12 +814,11 @@ async function handleTaskWorker(argv) {
       workspaceRoot,
       logFile
     },
-    () => captureTaskEdits(storedJob, () =>
-      executeTaskRun({
-        ...request,
-        sessionId: storedJob.sessionId,
-        onProgress: progress
-      })),
+    () => executeTaskRun({
+      ...request,
+      sessionId: storedJob.sessionId,
+      onProgress: progress
+    }),
     { logFile, queued: true }
   );
 }

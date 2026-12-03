@@ -10,11 +10,10 @@ try {
   if (input.cwd) {
     const root = resolveWorkspaceRoot(input.cwd);
     if (getConfig(root).stopReviewGate) {
-      await trackToolEdits(input, root, getCurrentSessionId({ sessionId: input.conversationId }));
+      trackToolEdits(input, root, getCurrentSessionId({ sessionId: input.conversationId }));
     }
   }
 } catch (error) {
   process.stderr.write(`Codex review could not record tool edits: ${error.message}\n`);
 }
-// PreToolUse "allow" delegates to the host's normal permission decision.
-console.log(JSON.stringify(process.argv[2] === "pre" ? { decision: "allow" } : {}));
+console.log("{}");
