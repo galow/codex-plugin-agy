@@ -1,5 +1,7 @@
 #!/usr/bin/env node
+// Modified for the Antigravity port of OpenAI codex-plugin-cc.
 
+import { once } from "node:events";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
@@ -8,7 +10,9 @@ import process from "node:process";
 import { parseArgs } from "./lib/args.mjs";
 import { BROKER_BUSY_RPC_CODE, CodexAppServerClient } from "./lib/app-server.mjs";
 import { parseBrokerEndpoint } from "./lib/broker-endpoint.mjs";
+import { BROKER_IDLE_TIMEOUT_ENV } from "./lib/broker-lifecycle.mjs";
 
+const DEFAULT_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 const STREAMING_METHODS = new Set(["turn/start", "review/start", "thread/compact/start"]);
 
 function buildStreamThreadIds(method, params, result) {
@@ -48,28 +52,41 @@ function writePidFile(pidFile) {
 async function main() {
   const [subcommand, ...argv] = process.argv.slice(2);
   if (subcommand !== "serve") {
-    throw new Error("Usage: node scripts/app-server-broker.mjs serve --endpoint <value> [--cwd <path>] [--pid-file <path>]");
+    throw new Error("Usage: node scripts/app-server-broker.mjs serve --endpoint <value> [--cwd <path>] [--pid-file <path>] [--idle-timeout-ms <ms>]");
   }
 
   const { options } = parseArgs(argv, {
-    valueOptions: ["cwd", "pid-file", "endpoint"]
+    valueOptions: ["cwd", "pid-file", "endpoint", "idle-timeout-ms"]
   });
 
   if (!options.endpoint) {
     throw new Error("Missing required --endpoint.");
+  }
+  const idleTimeoutMs = Number(options["idle-timeout-ms"] ?? process.env[BROKER_IDLE_TIMEOUT_ENV] ?? DEFAULT_IDLE_TIMEOUT_MS);
+  if (!Number.isInteger(idleTimeoutMs) || idleTimeoutMs < 0 || idleTimeoutMs > 2 ** 31 - 1) {
+    throw new Error("Broker idle timeout must be a whole number of milliseconds from 0 to 2147483647.");
   }
 
   const cwd = options.cwd ? path.resolve(process.cwd(), options.cwd) : process.cwd();
   const endpoint = String(options.endpoint);
   const listenTarget = parseBrokerEndpoint(endpoint);
   const pidFile = options["pid-file"] ? path.resolve(options["pid-file"]) : null;
-  writePidFile(pidFile);
 
   const appClient = await CodexAppServerClient.connect(cwd, { disableBroker: true });
   let activeRequestSocket = null;
   let activeStreamSocket = null;
   let activeStreamThreadIds = null;
+  let pendingRequests = 0;
+  let idleTimer = null;
+  let shuttingDown = false;
   const sockets = new Set();
+
+  function scheduleIdleShutdown() {
+    if (!idleTimeoutMs || idleTimer || shuttingDown || sockets.size || pendingRequests || activeStreamSocket) {
+      return;
+    }
+    idleTimer = setTimeout(() => void shutdown(server).catch(fail), idleTimeoutMs);
+  }
 
   function clearSocketOwnership(socket) {
     if (activeRequestSocket === socket) {
@@ -99,31 +116,43 @@ async function main() {
     }
   }
 
-  async function shutdown(server) {
+  async function shutdown(server, requester = null, requestId = null) {
+    if (shuttingDown) {
+      return;
+    }
+    shuttingDown = true;
+    clearTimeout(idleTimer);
+    // Closing the listening server also unlinks its Unix socket.
+    const closed = new Promise((resolve) => server.close(resolve));
     for (const socket of sockets) {
-      socket.end();
+      if (socket !== requester) {
+        socket.destroy();
+      }
     }
     await appClient.close().catch(() => {});
-    await new Promise((resolve) => server.close(resolve));
-    if (listenTarget.kind === "unix" && fs.existsSync(listenTarget.path)) {
-      fs.unlinkSync(listenTarget.path);
+    if (pidFile) {
+      fs.rmSync(pidFile, { force: true });
     }
-    if (pidFile && fs.existsSync(pidFile)) {
-      fs.unlinkSync(pidFile);
+    if (requester && !requester.destroyed) {
+      requester.end(`${JSON.stringify({ id: requestId, result: {} })}\n`, () => requester.destroy());
     }
+    await closed;
+    process.exit(0);
   }
 
   appClient.setNotificationHandler(routeNotification);
 
   const server = net.createServer((socket) => {
     sockets.add(socket);
+    clearTimeout(idleTimer);
+    idleTimer = null;
     socket.setEncoding("utf8");
     let buffer = "";
 
     socket.on("data", async (chunk) => {
       buffer += chunk;
       let newlineIndex = buffer.indexOf("\n");
-      while (newlineIndex !== -1) {
+      while (newlineIndex !== -1 && !socket.destroyed && !shuttingDown) {
         const line = buffer.slice(0, newlineIndex);
         buffer = buffer.slice(newlineIndex + 1);
         newlineIndex = buffer.indexOf("\n");
@@ -158,9 +187,8 @@ async function main() {
         }
 
         if (message.id !== undefined && message.method === "broker/shutdown") {
-          send(socket, { id: message.id, result: {} });
-          await shutdown(server);
-          process.exit(0);
+          await shutdown(server, socket, message.id).catch(fail);
+          return;
         }
 
         if (message.id === undefined) {
@@ -182,6 +210,7 @@ async function main() {
         }
 
         if (allowInterruptDuringActiveStream) {
+          pendingRequests += 1;
           try {
             const result = await appClient.request(message.method, message.params ?? {});
             send(socket, { id: message.id, result });
@@ -190,17 +219,21 @@ async function main() {
               id: message.id,
               error: buildJsonRpcError(error.rpcCode ?? -32000, error.message)
             });
+          } finally {
+            pendingRequests -= 1;
+            scheduleIdleShutdown();
           }
           continue;
         }
 
         const isStreaming = STREAMING_METHODS.has(message.method);
         activeRequestSocket = socket;
+        pendingRequests += 1;
 
         try {
           const result = await appClient.request(message.method, message.params ?? {});
           send(socket, { id: message.id, result });
-          if (isStreaming) {
+          if (isStreaming && sockets.has(socket)) {
             activeStreamSocket = socket;
             activeStreamThreadIds = buildStreamThreadIds(message.method, message.params ?? {}, result);
           }
@@ -218,6 +251,9 @@ async function main() {
           if (activeStreamSocket === socket && !isStreaming) {
             activeStreamSocket = null;
           }
+        } finally {
+          pendingRequests -= 1;
+          scheduleIdleShutdown();
         }
       }
     });
@@ -225,28 +261,30 @@ async function main() {
     socket.on("close", () => {
       sockets.delete(socket);
       clearSocketOwnership(socket);
+      scheduleIdleShutdown();
     });
 
-    socket.on("error", () => {
-      sockets.delete(socket);
-      clearSocketOwnership(socket);
-    });
+    socket.on("error", () => socket.destroy());
   });
 
-  process.on("SIGTERM", async () => {
-    await shutdown(server);
-    process.exit(0);
-  });
+  process.on("SIGTERM", () => void shutdown(server).catch(fail));
+  process.on("SIGINT", () => void shutdown(server).catch(fail));
 
-  process.on("SIGINT", async () => {
-    await shutdown(server);
-    process.exit(0);
-  });
-
-  server.listen(listenTarget.path);
+  try {
+    server.listen(listenTarget.path);
+    await once(server, "listening");
+    writePidFile(pidFile);
+  } catch (error) {
+    server.close();
+    await appClient.close().catch(() => {});
+    throw error;
+  }
+  scheduleIdleShutdown();
 }
 
-main().catch((error) => {
+function fail(error) {
   process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
   process.exit(1);
-});
+}
+
+main().catch(fail);

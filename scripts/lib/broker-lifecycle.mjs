@@ -10,6 +10,7 @@ import { resolveStateDir } from "./state.mjs";
 
 export const PID_FILE_ENV = "CODEX_COMPANION_APP_SERVER_PID_FILE";
 export const LOG_FILE_ENV = "CODEX_COMPANION_APP_SERVER_LOG_FILE";
+export const BROKER_IDLE_TIMEOUT_ENV = "CODEX_COMPANION_BROKER_IDLE_TIMEOUT_MS";
 const BROKER_STATE_FILE = "broker.json";
 
 export function createBrokerSessionDir(prefix = "cxc-") {
@@ -41,24 +42,48 @@ export async function waitForBrokerEndpoint(endpoint, timeoutMs = 2000) {
 }
 
 export async function sendBrokerShutdown(endpoint) {
-  await new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const socket = connectToEndpoint(endpoint);
     socket.setEncoding("utf8");
+    let response = "";
+    socket.setTimeout(5000, () => {
+      socket.destroy(new Error("Timed out waiting for the shared Codex broker to shut down."));
+    });
     socket.on("connect", () => {
       socket.write(`${JSON.stringify({ id: 1, method: "broker/shutdown", params: {} })}\n`);
     });
-    socket.on("data", () => {
-      socket.end();
-      resolve();
+    socket.on("data", (chunk) => {
+      response += chunk;
     });
-    socket.on("error", resolve);
-    socket.on("close", resolve);
+    socket.on("error", (error) => {
+      if (error.code === "ENOENT" || error.code === "ECONNREFUSED") {
+        resolve(false);
+      } else {
+        reject(error);
+      }
+    });
+    socket.on("end", () => {
+      try {
+        const reply = JSON.parse(response);
+        if (reply.id === 1 && reply.result && !reply.error) {
+          resolve(true);
+          return;
+        }
+      } catch {
+        // A live endpoint must acknowledge the shutdown request.
+      }
+      reject(new Error("The shared Codex broker did not acknowledge shutdown."));
+    });
   });
 }
 
-export function spawnBrokerProcess({ scriptPath, cwd, endpoint, pidFile, logFile, env = process.env }) {
+export function spawnBrokerProcess({ scriptPath, cwd, endpoint, pidFile, logFile, idleTimeoutMs, env = process.env }) {
   const logFd = fs.openSync(logFile, "a");
-  const child = spawn(process.execPath, [scriptPath, "serve", "--endpoint", endpoint, "--cwd", cwd, "--pid-file", pidFile], {
+  const argv = [scriptPath, "serve", "--endpoint", endpoint, "--cwd", cwd, "--pid-file", pidFile];
+  if (idleTimeoutMs != null) {
+    argv.push("--idle-timeout-ms", String(idleTimeoutMs));
+  }
+  const child = spawn(process.execPath, argv, {
     cwd,
     env,
     detached: true,
@@ -73,14 +98,18 @@ function resolveBrokerStateFile(cwd) {
   return path.join(resolveStateDir(cwd), BROKER_STATE_FILE);
 }
 
-export function loadBrokerSession(cwd) {
+export function loadBrokerSession(cwd, { requirePidFile = false } = {}) {
   const stateFile = resolveBrokerStateFile(cwd);
   if (!fs.existsSync(stateFile)) {
     return null;
   }
 
   try {
-    return JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    const session = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    if (requirePidFile && session?.pidFile && !fs.existsSync(session.pidFile)) {
+      return null;
+    }
+    return session;
   } catch {
     return null;
   }
@@ -93,10 +122,7 @@ export function saveBrokerSession(cwd, session) {
 }
 
 export function clearBrokerSession(cwd) {
-  const stateFile = resolveBrokerStateFile(cwd);
-  if (fs.existsSync(stateFile)) {
-    fs.unlinkSync(stateFile);
-  }
+  fs.rmSync(resolveBrokerStateFile(cwd), { force: true });
 }
 
 async function isBrokerEndpointReady(endpoint) {
@@ -143,6 +169,7 @@ export async function ensureBrokerSession(cwd, options = {}) {
     endpoint,
     pidFile,
     logFile,
+    idleTimeoutMs: options.idleTimeoutMs,
     env: options.env ?? process.env
   });
 
@@ -179,12 +206,12 @@ export function teardownBrokerSession({ endpoint = null, pidFile, logFile, sessi
     }
   }
 
-  if (pidFile && fs.existsSync(pidFile)) {
-    fs.unlinkSync(pidFile);
+  if (pidFile) {
+    fs.rmSync(pidFile, { force: true });
   }
 
-  if (logFile && fs.existsSync(logFile)) {
-    fs.unlinkSync(logFile);
+  if (logFile) {
+    fs.rmSync(logFile, { force: true });
   }
 
   if (endpoint) {
