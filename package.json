@@ -9,7 +9,7 @@
     "prebuild": "codex app-server generate-ts --experimental --out .generated/app-server-types",
     "build": "tsc -p tsconfig.app-server.json"
   },
-  "name": "codex-companion-antigravity",
+  "name": "codex-plugin-antigravity",
   "devDependencies": {
     "@types/node": "^25.5.0",
     "typescript": "^6.0.2"

@@ -3,7 +3,7 @@ import fs from "node:fs";
 
 const { conversationId, transcriptPath } = JSON.parse(fs.readFileSync(0, "utf8"));
 const injectSteps = typeof conversationId === "string" && /^[a-zA-Z0-9_-]+$/.test(conversationId)
-  ? [{ systemMessage: { systemMessage: `For Codex Companion commands in this conversation, pass --session-id ${conversationId}.` } }]
+  ? [{ systemMessage: { systemMessage: `For Codex Plugin commands in this conversation, pass --session-id ${conversationId}.` } }]
   : [];
 if (typeof transcriptPath === "string" && transcriptPath.trim()) {
   injectSteps.push({ systemMessage: {

@@ -1,4 +1,4 @@
-# Codex Companion for Antigravity
+# Codex Plugin for Antigravity
 
 此插件从 [OpenAI Codex plugin for Claude Code](https://github.com/openai/codex-plugin-cc) 的 `db52e28` 移植，保留原执行、审查和任务管理逻辑，并用 Antigravity 技能调用。源代码及修改按随附的 Apache-2.0 许可分发。
 
@@ -8,7 +8,7 @@
 
 ### Antigravity Desktop
 
-将整个仓库目录复制到 `~/.gemini/config/plugins/codex`，确认清单位于 `~/.gemini/config/plugins/codex/plugin.json`。如果只在一个项目启用，则复制到该项目的 `.agents/plugins/codex`。重新打开 Antigravity，在 **Customizations → Installed** 中确认 **Codex Companion** 已启用，再在目标项目的新会话里调用 `/codex-setup`。 [Google 桌面端安装文档](https://antigravity.google/docs/plugins#manual-plugin-installation)
+将整个仓库目录复制到 `~/.gemini/config/plugins/codex`，确认清单位于 `~/.gemini/config/plugins/codex/plugin.json`。如果只在一个项目启用，则复制到该项目的 `.agents/plugins/codex`。重新打开 Antigravity，在 **Customizations → Installed** 中确认 **Codex Plugin for Antigravity** 已启用，再在目标项目的新会话里调用 `/codex-setup`。 [Google 桌面端安装文档](https://antigravity.google/docs/plugins#manual-plugin-installation)
 
 ### Antigravity CLI
 

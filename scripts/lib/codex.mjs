@@ -45,7 +45,7 @@ import { loadBrokerSession } from "./broker-lifecycle.mjs";
 import { binaryAvailable } from "./process.mjs";
 
 const SERVICE_NAME = "antigravity_codex_plugin";
-const TASK_THREAD_PREFIX = "Codex Companion Task";
+const TASK_THREAD_PREFIX = "Codex Plugin Task";
 const DEFAULT_CONTINUE_PROMPT =
   "Continue from the current thread state. Pick the next highest-value step and follow through until the task is resolved.";
 

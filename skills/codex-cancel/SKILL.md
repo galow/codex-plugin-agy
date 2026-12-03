@@ -4,6 +4,6 @@ description: Cancel an active Codex background job in the current repository. Us
 disable-model-invocation: true
 ---
 
-Run commands in the target repository. Resolve `../../scripts/codex-companion.mjs` relative to this SKILL.md and pass its absolute path to `node`. Use the same repository for subsequent job commands. Use the conversation ID supplied by the SessionStart hook as `--session-id <id>` on every command, including resume-candidate checks. The companion also recognizes the host environment variable `ANTIGRAVITY_CONVERSATION_ID`.
+Run commands in the target repository. Resolve `../../scripts/codex-companion.mjs` relative to this SKILL.md and pass its absolute path to `node`. Use the same repository for subsequent job commands. Use the conversation ID supplied by the SessionStart hook as `--session-id <id>` on every command, including resume-candidate checks. The plugin also recognizes the host environment variable `ANTIGRAVITY_CONVERSATION_ID`.
 
 Run `cancel` with the supplied job ID, if any. Return the cancellation output.
