@@ -46,8 +46,6 @@ import { binaryAvailable } from "./process.mjs";
 
 const SERVICE_NAME = "antigravity_codex_plugin";
 const TASK_THREAD_PREFIX = "Codex Plugin Task";
-const DEFAULT_CONTINUE_PROMPT =
-  "Continue from the current thread state. Pick the next highest-value step and follow through until the task is resolved.";
 
 function cleanCodexStderr(stderr) {
   return stderr
@@ -1067,4 +1065,5 @@ export function readOutputSchema(schemaPath) {
   return readJsonFile(schemaPath);
 }
 
-export { DEFAULT_CONTINUE_PROMPT, TASK_THREAD_PREFIX };
+export { DEFAULT_CONTINUE_PROMPT } from "./prompts.mjs";
+export { TASK_THREAD_PREFIX };

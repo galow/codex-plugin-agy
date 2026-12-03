@@ -268,7 +268,7 @@ test("an overlapping Stop does not duplicate a review or consume newly recorded 
   assert.doesNotMatch(second, /first\.js/);
 });
 
-test("missing, malformed or stale transcripts never trigger a review", (t) => {
+test("missing, malformed or stale transcripts leave edits without a request pending", (t) => {
   const ws = makeWorkspace(t);
   setConfig(ws.cwd, "stopReviewGate", true);
   runToolHook(ws, 2, { name: "write_file", args: { Path: "sample.js" } });
@@ -280,4 +280,54 @@ test("missing, malformed or stale transcripts never trigger a review", (t) => {
   assert.deepEqual(stop(path.join(ws.root, "missing")), {});
   assert.deepEqual(stop(undefined), {});
   assert.deepEqual(readTrace(ws), []);
+});
+
+test("Stop reviews an edit with its saved request even without a usable transcript", (t) => {
+  const ws = makeWorkspace(t);
+  setConfig(ws.cwd, "stopReviewGate", true);
+  const input = { conversationId: "current", lastUserInput: "Check the job status." };
+  const recordEdit = (index, file, request) => runToolHook(ws, index, {
+    name: "edit_file", args: { Path: file }
+  }, { lastUserInput: request });
+  recordEdit(1, "known.js", "Fix the known issue.");
+  recordEdit(2, "unattributed.js", undefined);
+  assert.deepEqual(jsonOutput(runHook(ws, input)), {});
+
+  const transcriptPath = writeTranscript(ws, [{ type: "USER_INPUT", step_index: 0, content: "Earlier request." }]);
+  recordEdit(3, "second.js", "Fix another issue.");
+  assert.deepEqual(jsonOutput(runHook(ws, { ...input, transcriptPath })), {});
+  const prompts = readTrace(ws).filter(({ method }) => method === "turn/start").map((event) => event.params.input[0].text);
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[0], /Fix the known issue[\s\S]*known\.js/);
+  assert.match(prompts[1], /Fix another issue[\s\S]*second\.js/);
+  assert.doesNotMatch(prompts.join("\n"), /unattributed\.js|Check the job status/);
+});
+
+test("Stop reviews a completed write task once even after its job and log are pruned", (t) => {
+  const ws = makeWorkspace(t);
+  setConfig(ws.cwd, "stopReviewGate", true);
+  const release = path.join(ws.root, "write-release");
+  fs.writeFileSync(release, "");
+  const request = "Write the fixture file";
+  const env = { TEST_CODEX_WRITE_RELEASE: release, TEST_CODEX_WRITE_FILE: path.join(ws.cwd, "pruned.js") };
+  jsonOutput(runCli(ws, ["task", "--session-id", "current", "--write", "--json", "--", request], { env }));
+  const [completed] = listJobs(ws.cwd);
+  const jobFile = path.join(resolveStateDir(ws.cwd), "jobs", completed.id + ".json");
+  assert.equal(completed.status, "completed");
+  assert.equal(fs.existsSync(jobFile), true);
+  for (let index = 0; index < 50; index++) {
+    upsertJob(ws.cwd, { id: "other-job-" + index, sessionId: "another-chat", status: "completed" });
+  }
+  assert.equal(fs.existsSync(jobFile), false);
+  assert.equal(fs.existsSync(completed.logFile), false);
+
+  assert.deepEqual(jsonOutput(runHook(ws, { conversationId: "another-chat" })), {});
+  assert.equal(listJobs(ws.cwd).filter(({ kind }) => kind === "stop-review").length, 0);
+  assert.deepEqual(jsonOutput(runHook(ws, { conversationId: "current" })), {});
+  assert.deepEqual(jsonOutput(runHook(ws, { conversationId: "current" })), {});
+  const reviewJobs = listJobs(ws.cwd).filter(({ kind }) => kind === "stop-review");
+  assert.deepEqual(reviewJobs.map(({ sessionId }) => sessionId), ["current"]);
+  const reviews = readTrace(ws).filter(({ method, params }) => method === "turn/start" && params.input[0].text !== request);
+  assert.equal(reviews.length, 1);
+  assert.match(reviews[0].params.input[0].text, /Write the fixture file[\s\S]*pruned\.js/);
 });

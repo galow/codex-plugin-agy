@@ -1,5 +1,7 @@
 #!/usr/bin/env node
+import { createHash } from "node:crypto";
 import fs from "node:fs";
+import path from "node:path";
 import readline from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -38,12 +40,28 @@ lines.on("line", async (line) => {
       const capture = process.env.TEST_CODEX_IMPORT_CAPTURE;
       if (capture) fs.copyFileSync(session.path, capture);
       const message = process.env.TEST_CODEX_IMPORT_FAILURE;
+      let target = "imported-thread";
+      if (!message && process.env.TEST_CODEX_IMPORT_LEDGER) {
+        const ledgerFile = path.join(process.env.CODEX_HOME, "external_agent_session_imports.json");
+        const ledger = fs.existsSync(ledgerFile) ? JSON.parse(fs.readFileSync(ledgerFile, "utf8")) : { records: [] };
+        const contentHash = createHash("sha256").update(fs.readFileSync(session.path)).digest("hex");
+        const duplicate = ledger.records.some((record) =>
+          record.source_path === session.path && record.content_sha256 === contentHash
+        );
+        if (duplicate) {
+          target = null;
+        } else {
+          target = `imported-thread-${ledger.records.length + 1}`;
+          ledger.records.push({ source_path: session.path, content_sha256: contentHash, imported_thread_id: target });
+          fs.writeFileSync(ledgerFile, JSON.stringify(ledger));
+        }
+      }
       send({ method: "externalAgentConfig/import/completed", params: { importId: "unrelated", itemTypeResults: [] } });
       send({
         method: "externalAgentConfig/import/completed",
         params: { importId: "import-1", itemTypeResults: [{
           itemType: "SESSIONS",
-          successes: message ? [] : [{ source: session.path, target: "imported-thread" }],
+          successes: message || !target ? [] : [{ source: session.path, target }],
           failures: message ? [{ message }] : []
         }] }
       });

@@ -1,11 +1,11 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 
-import { DEFAULT_CONTINUE_PROMPT } from "./codex.mjs";
-import { atomicWriteJson, readOptionalJson } from "./fs.mjs";
+import { readOptionalJson } from "./fs.mjs";
+import { evidenceFile, jobReviewEdit, readReviewEvidence, relativeFile, saveReviewEvidence } from "./review-evidence.mjs";
 import { isActiveJob, listJobs, resolveJobFile, resolveStateDir } from "./state.mjs";
 import { tryDirectoryLock, withStateLock } from "./state-lock.mjs";
 
@@ -40,25 +40,6 @@ async function readTurns(input) {
   return turns;
 }
 
-function relativeFile(root, cwd, name) {
-  if (typeof name !== "string" || !name) return null;
-  const absolute = path.resolve(fs.realpathSync.native(cwd), name);
-  const parent = path.dirname(absolute);
-  let canonicalParent;
-  try { canonicalParent = fs.realpathSync.native(parent); }
-  catch (error) {
-    if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
-    canonicalParent = parent;
-  }
-  const file = path.relative(fs.realpathSync.native(root), path.join(canonicalParent, path.basename(absolute)));
-  return file && file !== ".." && !file.startsWith(".." + path.sep) && !path.isAbsolute(file) ? file : null;
-}
-
-function evidenceFile(stateDir, session, suffix) {
-  const key = createHash("sha256").update(session).digest("hex");
-  return path.join(stateDir, `review-${key}-${suffix}.json`);
-}
-
 export function trackToolEdits(input, workspace, session) {
   const tool = input.toolCall;
   if (!session || input.hookEventName !== "PostToolUse" || input.error ||
@@ -77,17 +58,6 @@ export function trackToolEdits(input, workspace, session) {
   });
 }
 
-function readReviewEvidence(file) {
-  const saved = readOptionalJson(file);
-  if (!saved || Array.isArray(saved)) return { edits: saved ?? [], stagedJobIds: [] };
-  return saved;
-}
-
-function saveReviewEvidence(file, evidence) {
-  if (evidence.edits.length || evidence.stagedJobIds.length) atomicWriteJson(file, evidence);
-  else fs.rmSync(file, { force: true });
-}
-
 export function tryReviewLock(workspace, session) {
   if (!session) return null;
   const stateDir = resolveStateDir(workspace);
@@ -97,12 +67,12 @@ export function tryReviewLock(workspace, session) {
 }
 
 export async function collectReviewEdits(input, workspace, session) {
-  const turns = await readTurns(input);
-  if (!turns) return { scopes: [], editIds: [] };
-  const jobs = listJobs(workspace).filter((job) => job.jobClass === "task" && job.write && job.sessionId === session);
-  const jobIds = new Set(jobs.map((job) => job.id));
   const stateDir = resolveStateDir(workspace);
   const file = evidenceFile(stateDir, session, "edits");
+  const needsTranscript = readReviewEvidence(file).edits.some((edit) => edit.request == null);
+  const turns = needsTranscript ? await readTurns(input) : null;
+  const jobs = listJobs(workspace).filter((job) => job.jobClass === "task" && job.write && job.sessionId === session);
+  const jobIds = new Set(jobs.map((job) => job.id));
   return withStateLock(stateDir, () => {
     const evidence = readReviewEvidence(file);
     const staged = new Set(evidence.stagedJobIds.filter((id) => jobIds.has(id)));
@@ -110,7 +80,7 @@ export async function collectReviewEdits(input, workspace, session) {
     const ready = [];
     const legacyJobEdits = new Map();
     for (const edit of evidence.edits) {
-      const request = edit.request ?? turns.findLast((turn) => turn.index < edit.index)?.request;
+      const request = edit.request ?? turns?.findLast((turn) => turn.index < edit.index)?.request;
       if (edit.files.length) {
         const entry = { id: edit.id ?? randomUUID(), index: edit.index, request, files: edit.files };
         // Keep queued edits from earlier turns and use their original request.
@@ -132,9 +102,8 @@ export async function collectReviewEdits(input, workspace, session) {
         if (edit) pending.push(edit);
         continue;
       }
-      const request = edit?.request || stored.request?.prompt || (stored.request?.resumeLast ? DEFAULT_CONTINUE_PROMPT : "");
-      const files = (stored.result?.touchedFiles ?? []).map((name) => relativeFile(workspace, workspace, name)).filter(Boolean);
-      if (files.length) ready.push({ id: randomUUID(), files, request });
+      const entry = jobReviewEdit(workspace, stored, edit);
+      if (entry) (entry.request == null ? pending : ready).push(entry);
       staged.add(job.id);
     }
     // Stage the actual files once. They survive review failures and job log pruning.

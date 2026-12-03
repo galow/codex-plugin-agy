@@ -6,6 +6,7 @@ import path from "node:path";
 
 import { atomicWriteJson, readOptionalJson } from "./fs.mjs";
 import { hasExited } from "./process.mjs";
+import { preservePrunedJobReview } from "./review-evidence.mjs";
 import { withStateLock } from "./state-lock.mjs";
 import { resolveWorkspaceRoot } from "./workspace.mjs";
 
@@ -119,8 +120,10 @@ export function transitionJob(cwd, id, change) {
     if (!previous || previous.status !== next.status) {
       for (const job of jobSummaries(jobs).slice(MAX_JOBS)) {
         if (isActiveJob(job)) continue;
+        const jobFile = path.join(jobs, job.id + ".json");
+        preservePrunedJobReview(cwd, dir, jobFile, job);
         fs.rmSync(path.join(jobs, job.id + ".log"), { force: true });
-        fs.rmSync(path.join(jobs, job.id + ".json"), { force: true });
+        fs.rmSync(jobFile, { force: true });
       }
     }
     return next;

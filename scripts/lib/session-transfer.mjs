@@ -1,9 +1,11 @@
-import { randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
 import { CodexAppServerClient } from "./app-server.mjs";
+import { tryDirectoryLock } from "./state-lock.mjs";
 
 const HOSTS = ["antigravity", "antigravity-cli", "antigravity-ide", "antigravity-acp"];
 const IMPORT_TIMEOUT_MS = 60_000;
@@ -67,16 +69,22 @@ async function readTranscript(file) {
   return messages;
 }
 
-async function stageTranscript(stagingHome, cwd, messages) {
+function importUuid(key, entry) {
+  const hex = createHash("sha256").update(`${key}:${entry}`).digest("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-8${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+
+async function stageTranscript(stagingHome, key, cwd, messages) {
   // The native importer accepts Claude Code JSONL under its projects directory.
   const project = path.join(stagingHome, ".claude", "projects", "antigravity-transfer");
   await fs.mkdir(project, { recursive: true });
-  const sessionId = randomUUID();
+  const sessionId = importUuid(key, "session");
   const source = path.join(project, `${sessionId}.jsonl`);
-  const fallbackTimestamp = new Date().toISOString();
+  const firstTimestamp = messages.map(({ timestamp }) => Date.parse(timestamp)).find(Number.isFinite);
+  const fallbackTimestamp = new Date(firstTimestamp ?? 0).toISOString();
   let parentUuid = null;
-  const entries = messages.map(({ role, text, timestamp }) => {
-    const uuid = randomUUID();
+  const entries = messages.map(({ role, text, timestamp }, index) => {
+    const uuid = importUuid(key, index);
     const millis = Date.parse(timestamp);
     const entry = {
       type: role, uuid, parentUuid, sessionId, cwd,
@@ -91,8 +99,23 @@ async function stageTranscript(stagingHome, cwd, messages) {
   return source;
 }
 
+async function findImportedThread(codexHome, source) {
+  let ledger;
+  try {
+    ledger = JSON.parse(await fs.readFile(path.join(codexHome, "external_agent_session_imports.json"), "utf8"));
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  }
+  const contentHash = createHash("sha256").update(await fs.readFile(source)).digest("hex");
+  return ledger.records?.findLast((record) =>
+    record.source_path === source && record.content_sha256 === contentHash &&
+    typeof record.imported_thread_id === "string"
+  )?.imported_thread_id ?? null;
+}
+
 /** @param {Awaited<ReturnType<typeof CodexAppServerClient.connect>>} client */
-async function importTranscript(client, cwd, source) {
+async function importTranscript(client, cwd, source, codexHome) {
   /** @typedef {import("../../.generated/app-server-types/v2/index.js").ExternalAgentConfigImportCompletedNotification} ImportCompleted */
   /** @type {Map<string, ImportCompleted>} */
   const completed = new Map();
@@ -135,10 +158,14 @@ async function importTranscript(client, cwd, source) {
     ]);
     const sessions = result.itemTypeResults.find(({ itemType }) => itemType === "SESSIONS");
     const threadId = sessions?.successes.find(({ source: imported }) => imported === source)?.target;
-    if (!threadId) {
-      throw new Error(sessions?.failures[0]?.message || "Codex did not return an imported thread for this conversation.");
-    }
-    return threadId;
+    if (threadId) return threadId;
+    const failure = sessions?.failures[0];
+    if (failure) throw new Error(failure.message);
+
+    // A previously imported session may be skipped without a success entry.
+    const previousThreadId = await findImportedThread(codexHome, source);
+    if (previousThreadId) return previousThreadId;
+    throw new Error("Codex did not return an imported thread for this conversation.");
   } catch (error) {
     if (error.rpcCode === -32601) {
       throw new Error("This Codex CLI version does not support session import. Update Codex CLI and retry.", { cause: error });
@@ -152,26 +179,44 @@ async function importTranscript(client, cwd, source) {
 export async function transferSession(cwd, options) {
   const sourcePath = await resolveTranscript(cwd, options);
   const messages = await readTranscript(sourcePath);
-  const stagingHome = await fs.mkdtemp(path.join(os.tmpdir(), "codex-antigravity-transfer-"));
+  const workspace = await fs.realpath(cwd);
+  const canonicalSource = await fs.realpath(sourcePath);
+  const key = createHash("sha256").update(JSON.stringify([workspace, canonicalSource, messages])).digest("hex");
+  const codexHome = path.resolve(cwd, process.env.CODEX_HOME || path.join(os.homedir(), ".codex"));
+  const stagingRoot = path.join(codexHome, ".antigravity-transfer");
+  await fs.mkdir(stagingRoot, { recursive: true, mode: 0o700 });
+  const importRoot = await fs.realpath(stagingRoot);
+  const stagingHome = path.join(importRoot, key);
+
+  const deadline = Date.now() + IMPORT_TIMEOUT_MS + 5000;
+  const lockName = `.${key}.lock`;
+  let release = tryDirectoryLock(importRoot, lockName);
+  while (!release && Date.now() < deadline) {
+    await delay(50);
+    release = tryDirectoryLock(importRoot, lockName);
+  }
+  if (!release) throw new Error("Timed out waiting for the matching Antigravity conversation transfer.");
+
   let client;
   try {
-    const importHome = await fs.realpath(stagingHome);
-    const source = await stageTranscript(importHome, cwd, messages);
-    const configuredHome = process.env.CODEX_HOME;
-    const codexHome = path.resolve(cwd, configuredHome || path.join(os.homedir(), ".codex"));
-    if (!configuredHome) await fs.mkdir(codexHome, { recursive: true, mode: 0o700 });
-    // Keep the temporary transcript out of the user's Claude projects and persist the thread in their Codex home.
-    client = await CodexAppServerClient.connect(cwd, {
+    // Codex's import ledger deduplicates by the staged path and file contents.
+    await fs.mkdir(stagingHome, { recursive: true, mode: 0o700 });
+    const source = await stageTranscript(stagingHome, key, workspace, messages);
+    client = await CodexAppServerClient.connect(workspace, {
       disableBroker: true,
-      env: { ...process.env, HOME: importHome, USERPROFILE: importHome, CODEX_HOME: codexHome }
+      env: { ...process.env, HOME: stagingHome, USERPROFILE: stagingHome, CODEX_HOME: codexHome }
     });
-    const threadId = await importTranscript(client, cwd, source);
+    const threadId = await importTranscript(client, workspace, source, codexHome);
     return { threadId, resumeCommand: `codex resume ${threadId}`, messages: messages.length, sourcePath };
   } finally {
     try {
       await client?.close();
     } finally {
-      await fs.rm(stagingHome, { recursive: true, force: true });
+      try {
+        await fs.rm(stagingHome, { recursive: true, force: true });
+      } finally {
+        release();
+      }
     }
   }
 }

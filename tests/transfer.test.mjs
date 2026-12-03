@@ -1,10 +1,34 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
-import { jsonOutput, makeWorkspace, readTrace, runCli, runScript, writeTranscript } from "./fixtures/workspace.mjs";
+import { companionScript, jsonOutput, makeWorkspace, readTrace, runCli, runScript, writeTranscript } from "./fixtures/workspace.mjs";
+
+test("identical concurrent and later transfers reuse the thread and changed transcripts import separately", async (t) => {
+  const ws = makeWorkspace(t);
+  const source = writeTranscript(ws, [{ type: "USER_INPUT", content: "Initial request" }]);
+  const args = ["transfer", "--source", source, "--json"];
+  const env = { CODEX_HOME: ws.root, TEST_CODEX_IMPORT_LEDGER: "1" };
+  const exec = promisify(execFile);
+  const transfer = () => exec(process.execPath, [companionScript, ...args], {
+    cwd: ws.cwd, env: { ...ws.env, ...env }, timeout: 10000
+  });
+  const [first, second] = await Promise.all([transfer(), transfer()]);
+  const original = JSON.parse(first.stdout);
+  assert.deepEqual(JSON.parse(second.stdout), original);
+  assert.deepEqual(jsonOutput(runCli(ws, args, { env })), original);
+  fs.appendFileSync(source, "\n" + JSON.stringify({ type: "PLANNER_RESPONSE", content: "Follow-up answer" }));
+  const updated = jsonOutput(runCli(ws, args, { env }));
+  assert.notEqual(updated.threadId, original.threadId);
+  assert.equal(updated.messages, 2);
+  const ledger = JSON.parse(fs.readFileSync(path.join(ws.root, "external_agent_session_imports.json"), "utf8"));
+  assert.deepEqual(ledger.records.map(({ imported_thread_id }) => imported_thread_id), [original.threadId, updated.threadId]);
+  assert.deepEqual(fs.readdirSync(path.join(ws.root, ".antigravity-transfer")), []);
+});
 
 test("transfer imports ordered text in the requested workspace and removes its staging transcript", (t) => {
   const ws = makeWorkspace(t);
@@ -31,7 +55,7 @@ test("transfer imports ordered text in the requested workspace and removes its s
   const trace = readTrace(ws);
   assert.deepEqual(trace.map(({ method }) => method), ["initialize", "externalAgentConfig/import"]);
   const [session] = trace[1].params.migrationItems[0].details.sessions;
-  assert.equal(session.cwd, target);
+  assert.equal(session.cwd, fs.realpathSync(target));
   assert.equal(fs.existsSync(session.path), false);
 
   const staged = fs.readFileSync(capture, "utf8");
@@ -87,4 +111,5 @@ test("transfer rejects malformed text before starting Codex and reports import f
   assert.equal(failed.stderr, "Fixture import error\n");
   const session = readTrace(ws).find(({ method }) => method === "externalAgentConfig/import").params.migrationItems[0].details.sessions[0];
   assert.equal(fs.existsSync(session.path), false);
+  assert.equal(jsonOutput(runCli(ws, args, { env: { CODEX_HOME: ws.root } })).threadId, "imported-thread");
 });
