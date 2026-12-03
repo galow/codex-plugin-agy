@@ -29,7 +29,9 @@ import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
 import {
   generateJobId,
   getConfig,
+  isActiveJob,
   listJobs,
+  resolveStateDir,
   setConfig,
   transitionJob
 } from "./lib/state.mjs";
@@ -54,6 +56,8 @@ import {
   SESSION_ID_ENV
 } from "./lib/tracked-jobs.mjs";
 import { transferSession } from "./lib/session-transfer.mjs";
+import { withStateLock } from "./lib/state-lock.mjs";
+import { captureTaskEdits } from "./lib/turn-edits.mjs";
 import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
 import {
   renderNativeReviewResult,
@@ -295,10 +299,6 @@ function renderStatusPayload(report, asJson) {
   return asJson ? report : renderStatusReport(report);
 }
 
-function isActiveJobStatus(status) {
-  return status === "queued" || status === "running";
-}
-
 function isUserTask(job) {
   // Older releases stored automatic stop reviews as ordinary tasks.
   return job.jobClass === "task" && job.title !== STOP_REVIEW_TITLE;
@@ -322,14 +322,14 @@ async function waitForSingleJobSnapshot(cwd, reference, options = {}) {
   const deadline = Date.now() + timeoutMs;
   let snapshot = buildSingleJobSnapshot(cwd, reference, options);
 
-  while (isActiveJobStatus(snapshot.job.status) && Date.now() < deadline) {
+  while (isActiveJob(snapshot.job) && Date.now() < deadline) {
     await sleep(Math.min(pollIntervalMs, Math.max(0, deadline - Date.now())));
     snapshot = buildSingleJobSnapshot(cwd, reference, options);
   }
 
   return {
     ...snapshot,
-    waitTimedOut: isActiveJobStatus(snapshot.job.status),
+    waitTimedOut: isActiveJob(snapshot.job),
     timeoutMs
   };
 }
@@ -338,7 +338,7 @@ function resolveLatestTrackedTaskThread(cwd, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   const jobs = sortJobsNewestFirst(listJobs(workspaceRoot)).filter((job) => job.id !== options.excludeJobId);
   const visibleJobs = filterJobsForCurrentSession(jobs, options);
-  const activeTask = visibleJobs.find((job) => isUserTask(job) && (job.status === "queued" || job.status === "running"));
+  const activeTask = visibleJobs.find((job) => isUserTask(job) && isActiveJob(job));
   if (activeTask) {
     throw new Error(`Task ${activeTask.id} is still running. Use /codex-status before continuing it.`);
   }
@@ -647,15 +647,18 @@ async function enqueueBackgroundTask(cwd, job, request) {
   const { logFile } = createTrackedProgress(job);
   appendLogLine(logFile, "Queued for background execution.");
 
-  transitionJob(job.workspaceRoot, job.id, () => ({
-    ...job, status: "queued", phase: "queued", pid: null, logFile, request
-  }));
+  let spawned;
   try {
-    const child = spawnDetachedTaskWorker(cwd, job.id, job.sessionId);
-    await once(child, "spawn");
+    transitionJob(job.workspaceRoot, job.id, () => {
+      const child = spawnDetachedTaskWorker(cwd, job.id, job.sessionId);
+      spawned = once(child, "spawn");
+      return { ...job, status: "queued", phase: "queued", pid: child.pid ?? null, logFile, request };
+    });
+    await spawned;
   } catch (error) {
+    await spawned?.catch(() => {});
     transitionJob(job.workspaceRoot, job.id, (previous) => previous?.status === "queued" ? {
-      status: "failed", phase: "failed", completedAt: nowIso(), errorMessage: error.message
+      status: "failed", phase: "failed", pid: null, completedAt: nowIso(), errorMessage: error.message
     } : null);
     throw error;
   }
@@ -753,42 +756,25 @@ async function handleTask(argv, stopReview = false) {
     resumeLast,
     stopReview
   });
+  const job = buildTaskJob(workspaceRoot, taskMetadata, write, sessionId);
+  const request = { cwd, model, effort, prompt, write, resumeLast, jobId: job.id, sessionId, stopReview };
+  if (!stopReview && write && sessionId && getConfig(workspaceRoot).stopReviewGate) {
+    job.reviewRequested = true;
+    job.request = request;
+  }
 
   if (options.background) {
     ensureCodexAvailable(cwd);
     requireTaskRequest(prompt, resumeLast);
-
-    const job = buildTaskJob(workspaceRoot, taskMetadata, write, sessionId);
-    const request = {
-      cwd,
-      model,
-      effort,
-      prompt,
-      write,
-      resumeLast,
-      jobId: job.id
-    };
     const { payload } = await enqueueBackgroundTask(cwd, job, request);
     outputCommandResult(payload, renderQueuedTaskLaunch(payload), options.json);
     return;
   }
 
-  const job = buildTaskJob(workspaceRoot, taskMetadata, write, sessionId);
   await runForegroundCommand(
     job,
-    (progress) =>
-      executeTaskRun({
-        cwd,
-        model,
-        effort,
-        prompt,
-        write,
-        resumeLast,
-        jobId: job.id,
-        sessionId,
-        stopReview,
-        onProgress: progress
-      }),
+    (progress) => captureTaskEdits(job, () =>
+      executeTaskRun({ ...request, onProgress: progress })),
     { json: options.json }
   );
 }
@@ -804,7 +790,8 @@ async function handleTaskWorker(argv) {
 
   const cwd = resolveCommandCwd(options);
   const workspaceRoot = resolveCommandWorkspace(options);
-  const storedJob = readStoredJob(workspaceRoot, options["job-id"]);
+  // The launcher publishes the queued record and worker PID under this lock.
+  const storedJob = withStateLock(resolveStateDir(workspaceRoot), () => readStoredJob(workspaceRoot, options["job-id"]));
   if (!storedJob) {
     throw new Error(`No stored job found for ${options["job-id"]}.`);
   }
@@ -829,12 +816,13 @@ async function handleTaskWorker(argv) {
       workspaceRoot,
       logFile
     },
-    () =>
+    () => captureTaskEdits(storedJob, () =>
       executeTaskRun({
         ...request,
+        sessionId: storedJob.sessionId,
         onProgress: progress
-      }),
-    { logFile }
+      })),
+    { logFile, queued: true }
   );
 }
 
@@ -931,7 +919,7 @@ async function handleCancel(argv) {
   const { workspaceRoot, job } = resolveCancelableJob(cwd, reference, { sessionId: options["session-id"] });
   let running;
   const nextJob = transitionJob(workspaceRoot, job.id, (previous) => {
-    if (!previous || !isActiveJobStatus(previous.status)) return null;
+    if (!previous || !isActiveJob(previous)) return null;
     running = previous;
     const completedAt = nowIso();
     return { status: "cancelled", phase: "cancelled", pid: null, cancelledAt: completedAt, completedAt, errorMessage: "Cancelled by user." };

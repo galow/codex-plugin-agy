@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import { promisify } from "node:util";
 import { listJobs, setConfig, upsertJob } from "../scripts/lib/state.mjs";
-import { hookScript, jsonOutput, makeWorkspace, readTrace, runCli, runScript, runToolHook, waitUntil, writeTranscript } from "./fixtures/workspace.mjs";
+import { companionScript, hookScript, jsonOutput, makeWorkspace, readTrace, runCli, runScript, runToolHook, waitUntil, writeTranscript } from "./fixtures/workspace.mjs";
+
+const exec = promisify(execFile);
 
 function runHook(workspace, input, env) {
   const payload = { cwd: workspace.cwd, terminationReason: "NO_TOOL_CALL", ...input };
@@ -118,11 +121,13 @@ test("shell evidence includes only changed paths, including a change committed b
   assert.doesNotMatch(prompt, /unrelated\.js/);
 });
 
-test("a detached write is reviewed once under its original request after a later stop", async (t) => {
+test("a detached shell write is reviewed once under its original request after a later stop", async (t) => {
   const ws = makeWorkspace(t);
+  execFileSync("git", ["init", "-q"], { cwd: ws.cwd });
   const release = path.join(ws.root, "release");
   const edited = path.join(ws.cwd, "background.js");
-  const env = { TEST_CODEX_WRITE_RELEASE: release, TEST_CODEX_WRITE_FILE: edited };
+  const env = { TEST_CODEX_WRITE_RELEASE: release, TEST_CODEX_WRITE_FILE: edited, TEST_CODEX_SHELL_WRITE: "1" };
+  fs.writeFileSync(path.join(ws.cwd, "previous.js"), "Unrelated earlier work\n");
   setConfig(ws.cwd, "stopReviewGate", true);
   const request = "Fix the settlement calculation.";
   const firstTurn = { type: "USER_INPUT", step_index: 0, content: request };
@@ -133,6 +138,14 @@ test("a detached write is reviewed once under its original request after a later
     runToolHook(ws, "PreToolUse", 1, launch);
     ({ jobId } = jsonOutput(runCli(ws, ["task", "--session-id", "current", "--background", "--write", "--json", "--", "Write the fixture file"], { env })));
     runToolHook(ws, "PostToolUse", 2, launch);
+    await waitUntil(() => readTrace(ws).some(({ method }) => method === "turn/start"));
+    const query = { id: "poll", name: "run_command", args: {
+      CommandLine: `node "${companionScript}" status --session-id current ${jobId}`
+    } };
+    runToolHook(ws, "PreToolUse", 3, query);
+    const status = jsonOutput(runCli(ws, ["status", jobId, "--session-id", "current", "--json"]));
+    assert.equal(status.job.status, "running");
+    runToolHook(ws, "PostToolUse", 4, query);
     const firstStop = runHook(ws, { conversationId: "current", transcriptPath, lastUserInput: request });
     assert.deepEqual(jsonOutput(firstStop), {});
     assert.match(firstStop.stderr, /is still running/);
@@ -144,11 +157,11 @@ test("a detached write is reviewed once under its original request after a later
   assert.equal(fs.readFileSync(edited, "utf8"), "Written by Codex\n");
 
   const nextRequest = "Show the task result.";
-  writeTranscript(ws, [firstTurn, { type: "USER_INPUT", step_index: 3, content: nextRequest }]);
+  writeTranscript(ws, [firstTurn, { type: "USER_INPUT", step_index: 5, content: nextRequest }]);
   const resultTool = { id: "result", name: "run_command" };
-  runToolHook(ws, "PreToolUse", 4, resultTool);
+  runToolHook(ws, "PreToolUse", 6, resultTool);
   jsonOutput(runCli(ws, ["result", "--session-id", "current", "--json", jobId]));
-  runToolHook(ws, "PostToolUse", 5, resultTool);
+  runToolHook(ws, "PostToolUse", 7, resultTool);
   const stop = (conversationId) => jsonOutput(runHook(ws, { conversationId, transcriptPath, lastUserInput: nextRequest }));
   stop("another-chat");
   assert.equal(listJobs(ws.cwd).filter((job) => job.kind === "stop-review").length, 0);
@@ -159,6 +172,127 @@ test("a detached write is reviewed once under its original request after a later
   const review = prompts.find((prompt) => prompt.includes("background.js"));
   assert.match(review, /Fix the settlement calculation\./);
   assert.doesNotMatch(review, /Show the task result/);
+  assert.doesNotMatch(review, /previous\.js/);
+});
+
+test("a task registered after PostToolUse can still be reviewed", async (t) => {
+  const ws = makeWorkspace(t);
+  setConfig(ws.cwd, "stopReviewGate", true);
+  const request = "Write the fixture file";
+  const transcriptPath = writeTranscript(ws, [{ type: "USER_INPUT", step_index: 0, content: request }]);
+  const shell = { id: "late-job", name: "run_command" };
+  const release = path.join(ws.root, "release");
+  const edited = path.join(ws.cwd, "late.js");
+  fs.writeFileSync(release, "");
+
+  runToolHook(ws, "PreToolUse", 1, shell);
+  runToolHook(ws, "PostToolUse", 2, shell);
+  const { jobId } = jsonOutput(runCli(ws, [
+    "task", "--session-id", "current", "--background", "--write", "--json", "--", request
+  ], { env: { TEST_CODEX_WRITE_RELEASE: release, TEST_CODEX_WRITE_FILE: edited } }));
+  await waitUntil(() => listJobs(ws.cwd).some((job) => job.id === jobId && job.status === "completed"));
+
+  const stop = (conversationId) => jsonOutput(runHook(ws, { conversationId, transcriptPath, lastUserInput: request }));
+  stop("another-chat");
+  assert.equal(listJobs(ws.cwd).filter((job) => job.kind === "stop-review").length, 0);
+  stop("current");
+  stop("current");
+  assert.equal(listJobs(ws.cwd).filter((job) => job.kind === "stop-review").length, 1);
+  const review = readTrace(ws).filter(({ method }) => method === "turn/start").at(-1).params.input[0].text;
+  assert.match(review, /late\.js/);
+  assert.match(review, /Write the fixture file/);
+});
+
+test("a background task cannot claim shell changes that overlap a different chat's edit", async (t) => {
+  const ws = makeWorkspace(t);
+  execFileSync("git", ["init", "-q"], { cwd: ws.cwd });
+  setConfig(ws.cwd, "stopReviewGate", true);
+  const release = path.join(ws.root, "release");
+  const edited = path.join(ws.cwd, "background.js");
+  const { jobId } = jsonOutput(runCli(ws, [
+    "task", "--session-id", "current", "--background", "--write", "--json", "--", "Write the fixture file"
+  ], { env: { TEST_CODEX_WRITE_RELEASE: release, TEST_CODEX_WRITE_FILE: edited, TEST_CODEX_SHELL_WRITE: "1" } }));
+  try {
+    await waitUntil(() => readTrace(ws).some(({ method }) => method === "turn/start"));
+    const foreign = { conversationId: "another-chat" };
+    const tool = { id: "foreign-edit", name: "write_file", args: { Path: "foreign.js" } };
+    runToolHook(ws, "PreToolUse", 1, tool, foreign);
+    fs.writeFileSync(path.join(ws.cwd, "foreign.js"), "From another chat.\n");
+    runToolHook(ws, "PostToolUse", 2, tool, foreign);
+  } finally {
+    fs.writeFileSync(release, "");
+  }
+  await waitUntil(() => listJobs(ws.cwd).some((job) => job.id === jobId && job.status === "completed"));
+  const result = jsonOutput(runCli(ws, ["result", jobId, "--session-id", "current", "--json"]));
+  assert.deepEqual(result.storedJob.result.touchedFiles, []);
+  assert.ok(fs.existsSync(edited));
+});
+
+test("Stop retains the original edits until review returns a valid decision", (t) => {
+  const ws = makeWorkspace(t);
+  setConfig(ws.cwd, "stopReviewGate", true);
+  const initial = { type: "USER_INPUT", step_index: 0, content: "Fix the settlement code." };
+  const transcriptPath = writeTranscript(ws, [initial]);
+  runToolHook(ws, "PostToolUse", 1, { name: "edit_file", args: { Path: "settlement.js" } });
+  const stop = (request, env) => runHook(ws, {
+    conversationId: "current", transcriptPath, lastUserInput: request
+  }, env);
+  const unavailable = stop(initial.content, { PATH: ws.root });
+  assert.deepEqual(jsonOutput(unavailable), {});
+  assert.match(unavailable.stderr, /not set up for the review gate/);
+
+  const followUp = { type: "USER_INPUT", step_index: 2, content: "Check whether review is working." };
+  writeTranscript(ws, [initial, followUp]);
+  const responseFile = path.join(ws.root, "review-response");
+  fs.writeFileSync(responseFile, "Unexpected output");
+  const env = { TEST_CODEX_REVIEW_RESPONSE: responseFile };
+  const malformed = jsonOutput(stop(followUp.content, env));
+  assert.equal(malformed.decision, "continue");
+  assert.match(malformed.reason, /unexpected answer/);
+
+  fs.writeFileSync(responseFile, "BLOCK: fixture finding");
+  assert.match(jsonOutput(stop(followUp.content, env)).reason, /fixture finding/);
+  assert.deepEqual(jsonOutput(stop(followUp.content, env)), {});
+  const prompts = readTrace(ws).filter(({ method }) => method === "turn/start").map((event) => event.params.input[0].text);
+  assert.equal(prompts.length, 2);
+  for (const prompt of prompts) {
+    assert.match(prompt, /Fix the settlement code/);
+    assert.match(prompt, /settlement\.js/);
+    assert.doesNotMatch(prompt, /Check whether review is working/);
+  }
+});
+
+test("an overlapping Stop does not duplicate a review or consume newly recorded edits", async (t) => {
+  const ws = makeWorkspace(t);
+  setConfig(ws.cwd, "stopReviewGate", true);
+  const request = "Fix the settlement code.";
+  const transcriptPath = writeTranscript(ws, [{ type: "USER_INPUT", step_index: 0, content: request }]);
+  const input = { conversationId: "current", transcriptPath, lastUserInput: request };
+  const edits = (index, file) => runToolHook(ws, "PostToolUse", index, { name: "edit_file", args: { Path: file } });
+  const prompts = () => readTrace(ws).filter(({ method }) => method === "turn/start").map((event) => event.params.input[0].text);
+  edits(1, "first.js");
+
+  const release = path.join(ws.root, "review-release");
+  const review = exec(process.execPath, [hookScript], {
+    cwd: ws.cwd, env: { ...ws.env, TEST_CODEX_REVIEW_RELEASE: release }, timeout: 10000
+  });
+  review.child.stdin.end(JSON.stringify({ cwd: ws.cwd, terminationReason: "NO_TOOL_CALL", ...input }));
+  try {
+    await waitUntil(() => prompts().length === 1);
+    edits(2, "second.js");
+    assert.deepEqual(jsonOutput(runHook(ws, input)), {});
+    assert.equal(prompts().length, 1);
+  } finally {
+    fs.writeFileSync(release, "");
+    assert.deepEqual(JSON.parse((await review).stdout), {});
+  }
+  assert.deepEqual(jsonOutput(runHook(ws, input)), {});
+  const [first, second] = prompts();
+  assert.equal(prompts().length, 2);
+  assert.match(first, /first\.js/);
+  assert.doesNotMatch(first, /second\.js/);
+  assert.match(second, /second\.js/);
+  assert.doesNotMatch(second, /first\.js/);
 });
 
 test("overlapping tools in another chat cannot supply shell evidence", (t) => {

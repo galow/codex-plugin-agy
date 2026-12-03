@@ -5,11 +5,16 @@ import os from "node:os";
 import path from "node:path";
 
 import { atomicWriteJson, readOptionalJson } from "./fs.mjs";
+import { hasExited } from "./process.mjs";
 import { withStateLock } from "./state-lock.mjs";
 import { resolveWorkspaceRoot } from "./workspace.mjs";
 
 const MAX_JOBS = 50;
 const DEFAULT_CONFIG = { stopReviewGate: false };
+
+export function isActiveJob(job) {
+  return job.status === "queued" || job.status === "running";
+}
 
 function isOwnedDirectory(stat, uid) {
   return stat?.isDirectory() && (uid === undefined || stat.uid === uid);
@@ -78,7 +83,17 @@ function jobSummaries(jobsDir) {
   const summaries = [];
   for (const entry of fs.readdirSync(jobsDir, { withFileTypes: true })) {
     if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
-    const { request, rendered, result, ...summary } = readOptionalJson(path.join(jobsDir, entry.name));
+    const file = path.join(jobsDir, entry.name);
+    const job = readOptionalJson(file);
+    if (isActiveJob(job) && hasExited(job.pid)) {
+      const timestamp = new Date().toISOString();
+      Object.assign(job, {
+        status: "failed", phase: "failed", pid: null, completedAt: timestamp, updatedAt: timestamp,
+        errorMessage: "Codex worker exited before recording a result."
+      });
+      atomicWriteJson(file, job);
+    }
+    const { request, rendered, result, ...summary } = job;
     summaries.push(summary);
   }
   return summaries.sort((a, b) => String(b.updatedAt ?? "").localeCompare(String(a.updatedAt ?? "")));
@@ -103,7 +118,7 @@ export function transitionJob(cwd, id, change) {
     atomicWriteJson(file, next);
     if (!previous || previous.status !== next.status) {
       for (const job of jobSummaries(jobs).slice(MAX_JOBS)) {
-        if (job.status === "queued" || job.status === "running") continue;
+        if (isActiveJob(job)) continue;
         fs.rmSync(path.join(jobs, job.id + ".log"), { force: true });
         fs.rmSync(path.join(jobs, job.id + ".json"), { force: true });
       }

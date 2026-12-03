@@ -124,6 +124,7 @@ export async function runTrackedJob(job, runner, options = {}) {
   const { workspaceRoot, id } = job;
   const logFile = options.logFile ?? job.logFile ?? null;
   const running = transitionJob(workspaceRoot, id, (previous) => {
+    if (options.queued && !previous) return null;
     if (previous && previous.status !== "queued") return null;
     return { ...job, status: "running", startedAt: nowIso(), phase: "starting", pid: process.pid, logFile };
   });

@@ -9,9 +9,9 @@ import { fileURLToPath } from "node:url";
 
 import { getCodexAvailability } from "./lib/codex.mjs";
 import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
-import { getConfig, listJobs } from "./lib/state.mjs";
+import { getConfig, isActiveJob, listJobs } from "./lib/state.mjs";
 import { filterJobsForCurrentSession, getCurrentSessionId, sortJobsNewestFirst } from "./lib/job-control.mjs";
-import { clearToolWindows, takeReviewEdits } from "./lib/turn-edits.mjs";
+import { acknowledgeReviewEdits, clearToolWindows, collectReviewEdits, tryReviewLock } from "./lib/turn-edits.mjs";
 import { SESSION_ID_ENV } from "./lib/tracked-jobs.mjs";
 import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
 
@@ -71,12 +71,13 @@ function parseStopReviewOutput(rawOutput) {
 
   const firstLine = text.split(/\r?\n/, 1)[0].trim();
   if (firstLine.startsWith("ALLOW:")) {
-    return { ok: true, reason: null };
+    return { ok: true, reviewed: true, reason: null };
   }
   if (firstLine.startsWith("BLOCK:")) {
     const reason = firstLine.slice("BLOCK:".length).trim() || text;
     return {
       ok: false,
+      reviewed: true,
       reason: `Codex stop-time review found issues that still need fixes before ending the session: ${reason}`
     };
   }
@@ -150,7 +151,7 @@ async function main() {
   }
 
   const jobs = sortJobsNewestFirst(filterJobsForCurrentSession(listJobs(workspaceRoot), { sessionId }));
-  const runningJob = jobs.find((job) => job.status === "queued" || job.status === "running");
+  const runningJob = jobs.find(isActiveJob);
   const runningTaskNote = runningJob
     ? `Codex task ${runningJob.id} is still running. Check /codex-status and use /codex-cancel ${runningJob.id} if you want to stop it before ending the session.`
     : null;
@@ -161,32 +162,37 @@ async function main() {
     return;
   }
 
-  const scopes = await takeReviewEdits(input, workspaceRoot, sessionId);
-  if (!scopes.length) {
+  const release = tryReviewLock(workspaceRoot, sessionId);
+  if (!release) {
     logNote(runningTaskNote);
     emitDecision({});
     return;
   }
 
-  const setupNote = buildSetupNote(cwd);
-  if (setupNote) {
-    logNote(setupNote);
+  try {
+    const { scopes, editIds } = await collectReviewEdits(input, workspaceRoot, sessionId);
+    if (scopes.length) {
+      const setupNote = buildSetupNote(cwd);
+      if (setupNote) {
+        logNote(setupNote);
+      } else {
+        const review = runStopReview(cwd, sessionId, scopes);
+        if (review.reviewed) acknowledgeReviewEdits(workspaceRoot, sessionId, editIds);
+        if (!review.ok) {
+          emitDecision({
+            decision: "continue",
+            reason: runningTaskNote ? `${runningTaskNote} ${review.reason}` : review.reason
+          });
+          return;
+        }
+      }
+    }
+
     logNote(runningTaskNote);
     emitDecision({});
-    return;
+  } finally {
+    release();
   }
-
-  const review = runStopReview(cwd, sessionId, scopes);
-  if (!review.ok) {
-    emitDecision({
-      decision: "continue",
-      reason: runningTaskNote ? `${runningTaskNote} ${review.reason}` : review.reason
-    });
-    return;
-  }
-
-  logNote(runningTaskNote);
-  emitDecision({});
 }
 
 try {

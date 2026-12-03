@@ -76,6 +76,7 @@ async function main() {
   let activeRequestSocket = null;
   let activeStreamSocket = null;
   let activeStreamThreadIds = null;
+  let activeStreamTurn = null;
   let pendingRequests = 0;
   let idleTimer = null;
   let shuttingDown = false;
@@ -95,6 +96,7 @@ async function main() {
     if (activeStreamSocket === socket) {
       activeStreamSocket = null;
       activeStreamThreadIds = null;
+      activeStreamTurn = null;
     }
   }
 
@@ -106,14 +108,29 @@ async function main() {
     send(target, message);
     if (message.method === "turn/completed" && activeStreamSocket === target) {
       const threadId = message.params?.threadId ?? null;
-      if (!threadId || !activeStreamThreadIds || activeStreamThreadIds.has(threadId)) {
+      const turnId = message.params?.turn?.id;
+      const matchesTurn = !activeStreamTurn || activeStreamTurn.turnId === turnId;
+      if (matchesTurn && (!threadId || !activeStreamThreadIds || activeStreamThreadIds.has(threadId))) {
         activeStreamSocket = null;
         activeStreamThreadIds = null;
+        activeStreamTurn = null;
         if (activeRequestSocket === target) {
           activeRequestSocket = null;
         }
       }
     }
+  }
+
+  function interruptAbandonedTurn(turn) {
+    if (!turn || turn.interruptRequested || shuttingDown) return;
+    pendingRequests += 1;
+    const { threadId, turnId } = turn;
+    void appClient.request("turn/interrupt", { threadId, turnId }).catch((error) => {
+      process.stderr.write(`Could not interrupt a disconnected Codex turn: ${error.message}\n`);
+    }).finally(() => {
+      pendingRequests -= 1;
+      scheduleIdleShutdown();
+    });
   }
 
   async function shutdown(server, requester = null, requestId = null) {
@@ -213,6 +230,9 @@ async function main() {
           pendingRequests += 1;
           try {
             const result = await appClient.request(message.method, message.params ?? {});
+            if (activeStreamTurn && activeStreamTurn.threadId === message.params?.threadId && activeStreamTurn.turnId === message.params?.turnId) {
+              activeStreamTurn.interruptRequested = true;
+            }
             send(socket, { id: message.id, result });
           } catch (error) {
             send(socket, {
@@ -233,9 +253,18 @@ async function main() {
         try {
           const result = await appClient.request(message.method, message.params ?? {});
           send(socket, { id: message.id, result });
-          if (isStreaming && sockets.has(socket)) {
-            activeStreamSocket = socket;
-            activeStreamThreadIds = buildStreamThreadIds(message.method, message.params ?? {}, result);
+          if (isStreaming) {
+            const threadId = result?.reviewThreadId ?? message.params?.threadId;
+            const turn = threadId && result?.turn?.status === "inProgress"
+              ? { threadId, turnId: result.turn.id }
+              : null;
+            if (sockets.has(socket) && !socket.destroyed) {
+              activeStreamSocket = socket;
+              activeStreamThreadIds = buildStreamThreadIds(message.method, message.params ?? {}, result);
+              activeStreamTurn = turn;
+            } else {
+              interruptAbandonedTurn(turn);
+            }
           }
           if (activeRequestSocket === socket) {
             activeRequestSocket = null;
@@ -249,7 +278,7 @@ async function main() {
             activeRequestSocket = null;
           }
           if (activeStreamSocket === socket && !isStreaming) {
-            activeStreamSocket = null;
+            clearSocketOwnership(socket);
           }
         } finally {
           pendingRequests -= 1;
@@ -260,7 +289,9 @@ async function main() {
 
     socket.on("close", () => {
       sockets.delete(socket);
+      const abandoned = activeStreamSocket === socket ? activeStreamTurn : null;
       clearSocketOwnership(socket);
+      interruptAbandonedTurn(abandoned);
       scheduleIdleShutdown();
     });
 

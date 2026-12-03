@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import test from "node:test";
 import { listJobs, upsertJob } from "../scripts/lib/state.mjs";
-import { jsonOutput, makeWorkspace, readTrace, runCli } from "./fixtures/workspace.mjs";
+import { jsonOutput, makeWorkspace, readTrace, runCli, waitUntil } from "./fixtures/workspace.mjs";
 
 const inheritedSession = { env: { CODEX_COMPANION_SESSION_ID: "other" } };
 
@@ -74,6 +74,33 @@ test("background resume propagates the explicit session to the detached worker",
   assert.equal(job.threadId, "thread-current");
   const resume = readTrace(workspace).find(({ method }) => method === "thread/resume");
   assert.equal(resume.sessionId, "current");
+});
+
+test("a terminated worker becomes a failed job and leaves a resumable thread", async (t) => {
+  const ws = makeWorkspace(t);
+  const session = ["--session-id", "current", "--json"];
+  const { jobId } = jsonOutput(runCli(ws, ["task", ...session, "--background", "--", "Hold the fixture turn"]));
+  const getJob = () => listJobs(ws.cwd).find((job) => job.id === jobId);
+  await waitUntil(() => {
+    const job = getJob();
+    return job?.status === "running" && job.pid && readTrace(ws).some(({ method }) => method === "turn/start");
+  });
+  process.kill(getJob().pid, "SIGKILL");
+
+  const failed = jsonOutput(runCli(ws, [
+    "status", jobId, ...session, "--wait", "--timeout-ms", "6000", "--poll-interval-ms", "100"
+  ]));
+  assert.equal(failed.waitTimedOut, false);
+  assert.equal(failed.job.status, "failed");
+  assert.equal(failed.job.pid, null);
+  assert.match(failed.job.errorMessage, /worker exited/);
+  const result = jsonOutput(runCli(ws, ["result", jobId, ...session]));
+  assert.equal(result.storedJob.status, "failed");
+  await waitUntil(() => readTrace(ws).some(({ method }) => method === "turn/interrupt"));
+
+  const resumed = jsonOutput(runCli(ws, ["task", "--resume", ...session]));
+  assert.equal(resumed.threadId, "new-thread");
+  assert.equal(getJob().status, "failed");
 });
 
 test("setup accepts an explicit session while keeping gate configuration per repository", (t) => {

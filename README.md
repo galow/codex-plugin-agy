@@ -26,7 +26,7 @@ agy plugin install "$PWD"
 - 按返回的任务 ID 使用 `/codex-status <job-id>`、`/codex-result <job-id>` 或 `/codex-cancel <job-id>`。
 - `/codex-review` 和 `/codex-adversarial-review` 执行只读代码审查。
 - `/codex-transfer` 将当前 Antigravity 聊天中的用户和助手文本导入一个新的本地 Codex 会话。历史轮次可在 Codex 中查看，也可用返回的 `codex resume <thread-id>` 继续。使用 `/codex-transfer --source <transcript.jsonl>` 可指定其他 Antigravity 聊天记录。移交范围为文本消息，需要支持会话导入的 Codex CLI。
-- 自动审查默认关闭。运行 `/codex-setup --enable-review-gate` 后，插件会收集编辑工具成功写入的文件、可归属的终端 Git 快照差异，以及 Codex 写入任务报告的文件。识别到并行会话的工具调用或后台写入时，插件跳过无法归属的终端快照。后台任务完成后，同一会话的下一次正常 Stop 会按原始请求审查任务报告的文件。每轮最多要求继续一次。
+- 自动审查默认关闭。运行 `/codex-setup --enable-review-gate` 后，插件会收集编辑工具成功写入的文件、可归属的 Git 快照差异，以及 Codex 写入任务报告的文件。后台任务完成后，同一会话的下一次正常 Stop 会审查这些修改。插件优先使用该任务对应的聊天请求，缺少关联时使用交给 Codex 的任务正文。并行写入导致归属不明时，插件跳过相关 Git 快照。审查暂时失败时保留待审记录，每轮最多要求继续一次。
 
 Antigravity 的外层终端沙箱可能阻止 Codex 访问本机认证、状态目录或网络。出现这种情况时，使用 Antigravity 对该次调用提供的批准选项。
 
