@@ -30,9 +30,12 @@ import {
   generateJobId,
   getConfig,
   isActiveJob,
+  isResumableTask,
+  isUserTask,
   listJobs,
   resolveStateDir,
   setConfig,
+  STOP_REVIEW_TITLE,
   transitionJob
 } from "./lib/state.mjs";
 import {
@@ -75,7 +78,6 @@ const DEFAULT_STATUS_WAIT_TIMEOUT_MS = 240000;
 const DEFAULT_STATUS_POLL_INTERVAL_MS = 2000;
 const VALID_REASONING_EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh"]);
 const MODEL_ALIASES = new Map([["spark", "gpt-5.3-codex-spark"]]);
-const STOP_REVIEW_TITLE = "Codex Stop Gate Review";
 
 function printUsage() {
   console.log(
@@ -298,23 +300,6 @@ function renderStatusPayload(report, asJson) {
   return asJson ? report : renderStatusReport(report);
 }
 
-function isUserTask(job) {
-  // Older releases stored automatic stop reviews as ordinary tasks.
-  return job.jobClass === "task" && job.title !== STOP_REVIEW_TITLE;
-}
-
-function findLatestResumableTaskJob(jobs) {
-  return (
-    jobs.find(
-      (job) =>
-        isUserTask(job) &&
-        job.threadId &&
-        job.status !== "queued" &&
-        job.status !== "running"
-    ) ?? null
-  );
-}
-
 async function waitForSingleJobSnapshot(cwd, reference, options = {}) {
   const timeoutMs = Math.max(0, Number(options.timeoutMs) || DEFAULT_STATUS_WAIT_TIMEOUT_MS);
   const pollIntervalMs = Math.max(100, Number(options.pollIntervalMs) || DEFAULT_STATUS_POLL_INTERVAL_MS);
@@ -342,7 +327,7 @@ function resolveLatestTrackedTaskThread(cwd, options = {}) {
     throw new Error(`Task ${activeTask.id} is still running. Use /codex-status before continuing it.`);
   }
 
-  const trackedTask = findLatestResumableTaskJob(visibleJobs);
+  const trackedTask = visibleJobs.find(isResumableTask);
   if (trackedTask) {
     return { id: trackedTask.threadId };
   }
@@ -621,8 +606,13 @@ async function runForegroundCommand(job, runner, options = {}) {
     logFile: options.logFile,
     stderr: !options.json
   });
-  const execution = await runTrackedJob(job, () => runner(progress), { logFile });
-  outputResult(options.json ? execution.payload : execution.rendered, options.json);
+  const execution = await runTrackedJob(job, () => {
+    if (!options.json && !job.sessionId) {
+      process.stderr.write(`[codex] Job ID: ${job.id}\n`);
+    }
+    return runner(progress);
+  }, { logFile });
+  outputResult(options.json ? { ...execution.payload, jobId: job.id } : execution.rendered, options.json);
   if (execution.exitStatus !== 0) {
     process.exitCode = execution.exitStatus;
   }
@@ -880,7 +870,7 @@ function handleTaskResumeCandidate(argv) {
   const workspaceRoot = resolveCommandWorkspace(options);
   const sessionId = getCurrentSessionId({ sessionId: options["session-id"] });
   const jobs = filterJobsForCurrentSession(sortJobsNewestFirst(listJobs(workspaceRoot)), { sessionId });
-  const candidate = findLatestResumableTaskJob(jobs);
+  const candidate = jobs.find(isResumableTask);
 
   const payload = {
     available: Boolean(candidate),

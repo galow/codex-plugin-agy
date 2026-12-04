@@ -12,9 +12,19 @@ import { resolveWorkspaceRoot } from "./workspace.mjs";
 
 const MAX_JOBS = 50;
 const DEFAULT_CONFIG = { stopReviewGate: false };
+export const STOP_REVIEW_TITLE = "Codex Stop Gate Review";
 
 export function isActiveJob(job) {
   return job.status === "queued" || job.status === "running";
+}
+
+export function isUserTask(job) {
+  // Older releases stored automatic stop reviews as ordinary tasks.
+  return job.jobClass === "task" && job.title !== STOP_REVIEW_TITLE;
+}
+
+export function isResumableTask(job) {
+  return isUserTask(job) && Boolean(job.threadId) && !isActiveJob(job);
 }
 
 function isOwnedDirectory(stat, uid) {
@@ -124,8 +134,16 @@ export function transitionJob(cwd, id, change) {
     const next = { createdAt: timestamp, ...previous, ...patch, id, updatedAt: timestamp };
     atomicWriteJson(file, next);
     if (!previous || previous.status !== next.status) {
-      for (const job of jobSummaries(jobs).slice(MAX_JOBS)) {
-        if (isActiveJob(job)) continue;
+      const summaries = jobSummaries(jobs);
+      // Keep one resumable task per identified session beyond the recent history.
+      const latestResumable = new Map();
+      for (const job of summaries) {
+        if (job.sessionId && isResumableTask(job) && !latestResumable.has(job.sessionId)) {
+          latestResumable.set(job.sessionId, job.id);
+        }
+      }
+      for (const job of summaries.slice(MAX_JOBS)) {
+        if (isActiveJob(job) || latestResumable.get(job.sessionId) === job.id) continue;
         const jobFile = path.join(jobs, job.id + ".json");
         preservePrunedJobReview(cwd, dir, jobFile, job);
         fs.rmSync(path.join(jobs, job.id + ".log"), { force: true });

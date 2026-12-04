@@ -354,6 +354,7 @@ test("Stop reviews a completed write task once even after its job and log are pr
   const jobFile = path.join(resolveStateDir(ws.cwd), "jobs", completed.id + ".json");
   assert.equal(completed.status, "completed");
   assert.equal(fs.existsSync(jobFile), true);
+  jsonOutput(runCli(ws, ["task", "--session-id", "current", "--json", "--", "Inspect the worktree"]));
   for (let index = 0; index < 50; index++) {
     upsertJob(ws.cwd, { id: "other-job-" + index, sessionId: "another-chat", status: "completed" });
   }
@@ -366,7 +367,8 @@ test("Stop reviews a completed write task once even after its job and log are pr
   assert.deepEqual(jsonOutput(runHook(ws, { conversationId: "current" })), {});
   const reviewJobs = listJobs(ws.cwd).filter(({ kind }) => kind === "stop-review");
   assert.deepEqual(reviewJobs.map(({ sessionId }) => sessionId), ["current"]);
-  const reviews = readTrace(ws).filter(({ method, params }) => method === "turn/start" && params.input[0].text !== request);
+  const reviews = readTrace(ws).filter(({ method, params }) =>
+    method === "turn/start" && params.input[0].text.includes("Review the Antigravity edits in these scopes."));
   assert.equal(reviews.length, 1);
   assert.match(reviews[0].params.input[0].text, /Write the fixture file[\s\S]*pruned\.js/);
 });

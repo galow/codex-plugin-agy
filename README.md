@@ -21,7 +21,7 @@ agy plugin install "$PWD"
 
 ## 使用
 
-- `/codex-setup` 检查本地 CLI 和登录状态。
+- `/codex-setup` 检查本地 CLI 和登录状态。缺少 Codex 且 npm 可用时，可以确认安装，安装完成后会重新检查。
 - `/codex-rescue --background 修复失败的测试，执行项目对应的测试命令` 让 Codex 在当前仓库执行。
 - 按返回的任务 ID 使用 `/codex-status <job-id>`、`/codex-result <job-id>` 或 `/codex-cancel <job-id>`。
 - `/codex-review` 和 `/codex-adversarial-review` 执行只读代码审查。
@@ -32,7 +32,9 @@ Antigravity 的外层终端沙箱可能阻止 Codex 访问本机认证、状态�
 
 任务记录按仓库和本机用户区分。macOS 和 Linux 默认使用系统临时目录中的 `antigravity-codex-companion-<uid>` 私有目录，Windows 使用当前用户的临时目录。升级时会继续使用归当前用户所有且权限安全的旧仓库目录，保留任务和日志路径。也可以通过 `CODEX_COMPANION_DATA` 指定持久目录，相对路径以目标仓库根目录为基准。同一个任务的派发、查询和取消需使用同一个仓库与状态目录。
 
-插件在会话开始时提供当前聊天 ID。命令按 `--session-id`、`CODEX_COMPANION_SESSION_ID`、`ANTIGRAVITY_CONVERSATION_ID` 的顺序选取会话。单独运行脚本时，可为同一组命令指定同一个会话 ID。没有会话 ID 时，新任务仍可执行；查询或取消这类任务需提供完整任务 ID，自动续跑只对已标识的会话开放。自动 Stop 审查不会成为续跑候选。
+插件在会话开始时提供当前聊天 ID。命令按 `--session-id`、`CODEX_COMPANION_SESSION_ID`、`ANTIGRAVITY_CONVERSATION_ID` 的顺序选取会话。单独运行脚本时，可为同一组命令指定同一个会话 ID。没有会话 ID 时，使用命令返回的完整任务 ID 查询或取消任务。前台命令的 JSON 输出包含 `jobId`，文本模式在 stderr 显示任务 ID。
+
+仓库保留最近 50 条任务记录，也保留进行中的任务和每个已标识会话最近的一条可续跑任务。自动续跑只对已标识的会话开放，自动 Stop 审查不会成为续跑候选。
 
 共享 broker 在没有客户端连接和进行中的请求或流时开始计时，默认空闲 30 分钟后自动退出，并清理 socket 和 PID 文件。可以通过环境变量 `CODEX_COMPANION_BROKER_IDLE_TIMEOUT_MS` 设置空闲毫秒数，设为 `0` 可禁用自动退出。也可以从目标仓库运行 `node scripts/codex-companion.mjs shutdown` 主动关闭该仓库的 broker。
 

@@ -62,6 +62,27 @@ test("foreground resume records the explicit session and picks its thread", (t) 
   assert.equal(job.sessionId, "current");
 });
 
+test("other chats cannot prune the last resumable task of a session", (t) => {
+  const ws = makeWorkspace(t);
+  const session = ["--session-id", "current", "--json"];
+  const original = jsonOutput(runCli(ws, ["task", ...session, "--", "First task"]));
+  const latest = jsonOutput(runCli(ws, ["task", ...session, "--", "Second task"]));
+  upsertJob(ws.cwd, {
+    id: "legacy-stop", title: "Codex Stop Gate Review", jobClass: "task",
+    status: "completed", sessionId: "current", threadId: "old-gate"
+  });
+  for (let index = 0; index < 55; index++) {
+    upsertJob(ws.cwd, { id: "other-review-" + index, jobClass: "review", status: "completed", sessionId: "other" });
+  }
+
+  const records = listJobs(ws.cwd);
+  assert.equal(records.length, 51);
+  assert.deepEqual(records.filter(({ sessionId }) => sessionId === "current").map(({ id }) => id), [latest.jobId]);
+  assert.equal(runCli(ws, ["result", original.jobId, ...session]).status, 1);
+  assert.equal(jsonOutput(runCli(ws, ["task-resume-candidate", ...session])).candidate.id, latest.jobId);
+  assert.equal(jsonOutput(runCli(ws, ["task", "--resume", ...session])).threadId, latest.threadId);
+});
+
 test("background resume propagates the explicit session to the detached worker", (t) => {
   const workspace = makeWorkspace(t);
   seedTask(workspace, "current", "completed");

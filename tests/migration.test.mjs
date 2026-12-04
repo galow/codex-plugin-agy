@@ -65,6 +65,23 @@ test("the SessionStart hook returns an empty response for empty or whitespace-on
   }
 });
 
+test("unscoped foreground commands expose the full job ID for status and result", (t) => {
+  const ws = makeWorkspace(t);
+  const task = jsonOutput(runCli(ws, ["task", "--json", "--", "Inspect this workspace"]));
+  assert.match(task.jobId, /^task-/);
+  assert.equal(jsonOutput(runCli(ws, ["status", task.jobId, "--json"])).job.status, "completed");
+  assert.equal(jsonOutput(runCli(ws, ["result", task.jobId, "--json"])).storedJob.result.rawOutput, task.rawOutput);
+
+  const text = runCli(ws, ["task", "--", "Inspect another file"]);
+  assert.equal(text.status, 0, text.stderr);
+  assert.equal(text.stdout, "ALLOW: fixture response\n");
+  const textId = text.stderr.match(/^\[codex\] Job ID: (task-\S+)$/m)?.[1];
+  assert.ok(textId);
+  assert.equal(jsonOutput(runCli(ws, ["result", textId, "--json"])).job.id, textId);
+
+  assert.equal(jsonOutput(runCli(ws, ["status", "--all", "--json"])).latestFinished, null);
+});
+
 test("stop reviews and legacy stop jobs cannot displace the user thread", (t) => {
   const ws = makeWorkspace(t);
   const session = ["--session-id", "A", "--json"];
