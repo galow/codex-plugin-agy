@@ -1,7 +1,13 @@
 #!/usr/bin/env node
 import fs from "node:fs";
 
-const { conversationId, transcriptPath } = JSON.parse(fs.readFileSync(0, "utf8"));
+const input = fs.readFileSync(0, "utf8").trim();
+if (!input) {
+  console.log("{}");
+  process.exit(0);
+}
+
+const { conversationId, transcriptPath } = JSON.parse(input);
 const injectSteps = typeof conversationId === "string" && /^[a-zA-Z0-9_-]+$/.test(conversationId)
   ? [{ systemMessage: { systemMessage: `For Codex Plugin commands in this conversation, pass --session-id ${conversationId}.` } }]
   : [];

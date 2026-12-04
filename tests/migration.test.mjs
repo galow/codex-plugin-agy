@@ -55,6 +55,16 @@ test("the host session scopes tasks and missing identity never selects another j
   assert.match(start.injectSteps[0].systemMessage.systemMessage, /--session-id host-chat/);
 });
 
+test("the SessionStart hook returns an empty response for empty or whitespace-only stdin", (t) => {
+  const ws = makeWorkspace(t);
+  const script = fileURLToPath(new URL("../scripts/session-start-hook.mjs", import.meta.url));
+  for (const input of ["", " \t\n"]) {
+    const result = runScript(ws, script, [], { input });
+    assert.deepEqual(jsonOutput(result), {});
+    assert.equal(result.stderr, "");
+  }
+});
+
 test("stop reviews and legacy stop jobs cannot displace the user thread", (t) => {
   const ws = makeWorkspace(t);
   const session = ["--session-id", "A", "--json"];

@@ -32,7 +32,12 @@ function ensurePrivateDirectory(dir) {
 
 export function resolveStateDir(cwd) {
   const workspace = resolveWorkspaceRoot(cwd);
-  const canonical = fs.realpathSync.native(workspace);
+  let canonical;
+  try {
+    canonical = fs.realpathSync.native(workspace);
+  } catch {
+    canonical = workspace;
+  }
   const slug = path.basename(workspace).replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "workspace";
   const hash = createHash("sha256").update(canonical).digest("hex").slice(0, 16);
   const name = `${slug}-${hash}`;
@@ -86,6 +91,7 @@ function jobSummaries(jobsDir) {
     if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
     const file = path.join(jobsDir, entry.name);
     const job = readOptionalJson(file);
+    if (!job || typeof job !== "object" || Array.isArray(job)) continue;
     if (isActiveJob(job) && hasExited(job.pid)) {
       const timestamp = new Date().toISOString();
       Object.assign(job, {

@@ -8,7 +8,7 @@ import { createBrokerEndpoint, parseBrokerEndpoint } from "../scripts/lib/broker
 import { detectDefaultBranch, getWorkingTreeState, resolveReviewTarget } from "../scripts/lib/git.mjs";
 import { buildStatusSnapshot, readStoredJob } from "../scripts/lib/job-control.mjs";
 import { renderJobStatusReport, renderStoredJobResult } from "../scripts/lib/render.mjs";
-import { getConfig, resolveStateDir, setConfig } from "../scripts/lib/state.mjs";
+import { getConfig, listJobs, resolveStateDir, setConfig, upsertJob } from "../scripts/lib/state.mjs";
 import { createJobRecord, runTrackedJob } from "../scripts/lib/tracked-jobs.mjs";
 import { makeWorkspace } from "./fixtures/workspace.mjs";
 
@@ -34,6 +34,26 @@ test("state uses CODEX_COMPANION_DATA and isolates repositories with the same ba
   setConfig(cwd, "stopReviewGate", true);
   assert.equal(getConfig(cwd).stopReviewGate, true);
   assert.equal(getConfig(otherRepo).stopReviewGate, false);
+});
+
+test("state resolves for a workspace that does not exist yet", (t) => {
+  const { root, data } = makeWorkspace(t);
+  const missing = path.join(root, "missing");
+  const stateDir = resolveStateDir(missing);
+  assert.equal(path.dirname(stateDir), path.join(data, "state"));
+  assert.match(path.basename(stateDir), /^missing-[0-9a-f]{16}$/);
+  assert.ok(fs.statSync(stateDir).isDirectory());
+  assert.equal(fs.existsSync(missing), false);
+});
+
+test("listJobs ignores null and other non-record job files", (t) => {
+  const { cwd } = makeWorkspace(t);
+  const job = upsertJob(cwd, { id: "valid", status: "completed" });
+  const jobsDir = path.join(resolveStateDir(cwd), "jobs");
+  fs.writeFileSync(path.join(jobsDir, "null.json"), "null");
+  fs.writeFileSync(path.join(jobsDir, "string.json"), '"invalid"');
+  fs.writeFileSync(path.join(jobsDir, "array.json"), "[]");
+  assert.deepEqual(listJobs(cwd), [job]);
 });
 
 test("tracked jobs persist running and completed states and render stored output", async (t) => {
