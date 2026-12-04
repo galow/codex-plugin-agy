@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
 import { listJobs, upsertJob } from "../scripts/lib/state.mjs";
 import { jsonOutput, makeWorkspace, readTrace, runCli, waitUntil } from "./fixtures/workspace.mjs";
@@ -129,4 +131,25 @@ test("both review commands record their job in the explicit session", (t) => {
     assert.equal(job.jobClass, "review");
     assert.equal(job.status, "completed");
   }
+});
+
+test("adversarial review honors the explicit base in a dirty worktree and preserves focus text", (t) => {
+  const workspace = makeWorkspace(t);
+  const git = (...args) => execFileSync("git", args, { cwd: workspace.cwd });
+  git("init", "-q", "-b", "main");
+  git("-c", "user.name=Test", "-c", "user.email=test@example.com",
+    "commit", "-q", "--allow-empty", "--no-gpg-sign", "-m", "Initial commit");
+  git("switch", "-q", "-c", "feature");
+  fs.writeFileSync(path.join(workspace.cwd, "working-tree.txt"), "Local work\n");
+
+  const focus = '--scope working-tree appears in the docs. Check "retry behavior".';
+  const review = jsonOutput(runCli(workspace, [
+    "adversarial-review", "--session-id", "current", "--json", "--base", "main", "--", focus
+  ], inheritedSession));
+
+  assert.equal(review.target.mode, "branch");
+  assert.equal(review.target.baseRef, "main");
+  const turn = readTrace(workspace).find(({ method }) => method === "turn/start");
+  assert.ok(turn.params.input[0].text.includes(focus));
+  assert.equal(listJobs(workspace.cwd)[0].sessionId, "current");
 });

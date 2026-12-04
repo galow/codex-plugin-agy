@@ -71,13 +71,12 @@ function parseStopReviewOutput(rawOutput) {
 
   const firstLine = text.split(/\r?\n/, 1)[0].trim();
   if (firstLine.startsWith("ALLOW:")) {
-    return { ok: true, reviewed: true, reason: null };
+    return { ok: true, reason: null };
   }
   if (firstLine.startsWith("BLOCK:")) {
     const reason = firstLine.slice("BLOCK:".length).trim() || text;
     return {
       ok: false,
-      reviewed: true,
       reason: `Codex stop-time review found issues that still need fixes before ending the session: ${reason}`
     };
   }
@@ -176,7 +175,6 @@ async function main() {
         logNote(setupNote);
       } else {
         const review = runStopReview(cwd, sessionId, scopes);
-        if (review.reviewed) acknowledgeReviewEdits(workspaceRoot, sessionId, editIds);
         if (!review.ok) {
           emitDecision({
             decision: "continue",
@@ -184,6 +182,7 @@ async function main() {
           });
           return;
         }
+        acknowledgeReviewEdits(workspaceRoot, sessionId, editIds);
       }
     }
 

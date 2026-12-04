@@ -201,14 +201,14 @@ test("a queued review from the old tool hook retains its request when the job fi
   assert.doesNotMatch(review, /Is the task done/);
 });
 
-test("Stop retains the original edits until review returns a valid decision", (t) => {
+test("Stop retains the original edits across failures and blocks until review allows them", (t) => {
   const ws = makeWorkspace(t);
   setConfig(ws.cwd, "stopReviewGate", true);
   const initial = { type: "USER_INPUT", step_index: 0, content: "Fix the settlement code." };
   const transcriptPath = writeTranscript(ws, [initial]);
   runToolHook(ws, 1, { name: "edit_file", args: { Path: "settlement.js" } });
-  const stop = (request, env) => runHook(ws, {
-    conversationId: "current", transcriptPath, lastUserInput: request
+  const stop = (request, env, extra = {}) => runHook(ws, {
+    conversationId: "current", transcriptPath, lastUserInput: request, ...extra
   }, env);
   const unavailable = stop(initial.content, { PATH: ws.root });
   assert.deepEqual(jsonOutput(unavailable), {});
@@ -224,10 +224,17 @@ test("Stop retains the original edits until review returns a valid decision", (t
   assert.match(malformed.reason, /unexpected answer/);
 
   fs.writeFileSync(responseFile, "BLOCK: fixture finding");
-  assert.match(jsonOutput(stop(followUp.content, env)).reason, /fixture finding/);
+  const blocked = jsonOutput(stop(followUp.content, env));
+  assert.equal(blocked.decision, "continue");
+  assert.match(blocked.reason, /fixture finding/);
+  assert.deepEqual(jsonOutput(stop(followUp.content, env, { continuationActive: true })), {});
+  assert.deepEqual(jsonOutput(stop(followUp.content, env)), blocked);
+
+  fs.writeFileSync(responseFile, "ALLOW: fixture resolved");
+  assert.deepEqual(jsonOutput(stop(followUp.content, env)), {});
   assert.deepEqual(jsonOutput(stop(followUp.content, env)), {});
   const prompts = readTrace(ws).filter(({ method }) => method === "turn/start").map((event) => event.params.input[0].text);
-  assert.equal(prompts.length, 2);
+  assert.equal(prompts.length, 4);
   for (const prompt of prompts) {
     assert.match(prompt, /Fix the settlement code/);
     assert.match(prompt, /settlement\.js/);
