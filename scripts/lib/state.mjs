@@ -94,7 +94,7 @@ function jobSummaries(jobsDir) {
       });
       atomicWriteJson(file, job);
     }
-    const { request, rendered, result, ...summary } = job;
+    const { request, rendered, result, reviewFiles, ...summary } = job;
     summaries.push(summary);
   }
   return summaries.sort((a, b) => String(b.updatedAt ?? "").localeCompare(String(a.updatedAt ?? "")));

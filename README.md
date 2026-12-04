@@ -8,14 +8,14 @@
 
 ### Antigravity Desktop
 
-将整个仓库目录复制到 `~/.gemini/config/plugins/codex`，确认清单位于 `~/.gemini/config/plugins/codex/plugin.json`。如果只在一个项目启用，则复制到该项目的 `.agents/plugins/codex`。重新打开 Antigravity，在 **Customizations → Installed** 中确认 **Codex Plugin for Antigravity** 已启用，再在目标项目的新会话里调用 `/codex-setup`。 [Google 桌面端安装文档](https://antigravity.google/docs/plugins#manual-plugin-installation)
+将仓库中 Git 跟踪的文件复制到 `~/.gemini/config/plugins/codex`，确认清单位于 `~/.gemini/config/plugins/codex/plugin.json`。可用 `git archive HEAD` 导出当前提交的安装文件。如果只在一个项目启用，则复制到该项目的 `.agents/plugins/codex`。重新打开 Antigravity，在 **Customizations → Installed** 中确认 **Codex Plugin for Antigravity** 已启用，再在目标项目的新会话里调用 `/codex-setup`。 [Google 桌面端安装文档](https://antigravity.google/docs/plugins#manual-plugin-installation)
 
 ### Antigravity CLI
 
-如果已安装 `agy`，也可以从此目录运行：
+如果已安装 `agy`，也可以从导出的插件目录运行：
 
 ```sh
-agy plugin validate "$PWD"
+agy plugin validate --strict "$PWD"
 agy plugin install "$PWD"
 ```
 
@@ -26,7 +26,7 @@ agy plugin install "$PWD"
 - 按返回的任务 ID 使用 `/codex-status <job-id>`、`/codex-result <job-id>` 或 `/codex-cancel <job-id>`。
 - `/codex-review` 和 `/codex-adversarial-review` 执行只读代码审查。
 - `/codex-transfer` 将当前 Antigravity 聊天中的用户和助手文本导入本地 Codex 会话。同一份聊天记录的文本内容未变时，重复导入同一工作区会复用会话。历史轮次可在 Codex 中查看，也可用返回的 `codex resume <thread-id>` 继续。使用 `/codex-transfer --source <transcript.jsonl>` 可指定其他 Antigravity 聊天记录。移交范围为文本消息，需要支持会话导入的 Codex CLI。
-- 自动审查默认关闭。运行 `/codex-setup --enable-review-gate` 后，插件会在同一会话的正常 Stop 时审查成功的 Antigravity 编辑工具记录和 Codex 写入任务报告的文件。编辑工具记录关联发起编辑的聊天请求，Codex 报告关联派发时的任务正文。审查发现阻塞问题时，会请求 Antigravity 继续处理，并保留待审记录，直到之后的正常 Stop 审查通过。Stop 跳过、审查暂时失败，或任务历史因达到保留上限而清理时，待审记录也会保留。只通过 shell 写入且未出现在 Codex 报告中的改动，可用 `/codex-review` 手动审查。
+- 自动审查默认关闭。运行 `/codex-setup --enable-review-gate` 后，插件会在同一会话的正常 Stop 时审查成功的 Antigravity 编辑工具记录和 Codex 写入任务报告的文件。编辑工具记录关联发起编辑的聊天请求，Codex 报告关联派发时的任务正文，取消任务后仍可审查已记录的改动。审查发现阻塞问题时，会请求 Antigravity 继续处理，并在这次返工的正常 Stop 复核。每轮最多请求一次继续。如果复核仍有问题，插件会记录原因并保留待审记录，供下次正常 Stop 审查。Stop 跳过、审查暂时失败，或任务历史因达到保留上限而清理时，待审记录也会保留。只通过 shell 写入且未出现在 Codex 报告中的改动，可用 `/codex-review` 手动审查。
 
 Antigravity 的外层终端沙箱可能阻止 Codex 访问本机认证、状态目录或网络。出现这种情况时，使用 Antigravity 对该次调用提供的批准选项。
 

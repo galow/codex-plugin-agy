@@ -143,7 +143,7 @@ async function main() {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   const config = getConfig(workspaceRoot);
   const sessionId = getHookSessionId(input);
-  if (input.continuationActive || (input.terminationReason !== undefined && input.terminationReason !== "NO_TOOL_CALL")) {
+  if (input.terminationReason !== undefined && input.terminationReason !== "NO_TOOL_CALL") {
     emitDecision({});
     return;
   }
@@ -175,14 +175,18 @@ async function main() {
         logNote(setupNote);
       } else {
         const review = runStopReview(cwd, sessionId, scopes);
-        if (!review.ok) {
+        if (review.ok) {
+          acknowledgeReviewEdits(workspaceRoot, sessionId, editIds);
+        } else if (input.continuationActive) {
+          // Recheck the fixes, but request only one continuation per host turn.
+          logNote(review.reason);
+        } else {
           emitDecision({
             decision: "continue",
             reason: runningTaskNote ? `${runningTaskNote} ${review.reason}` : review.reason
           });
           return;
         }
-        acknowledgeReviewEdits(workspaceRoot, sessionId, editIds);
       }
     }
 

@@ -7,7 +7,7 @@
  * @typedef {import("./app-server-protocol").ThreadStartParams} ThreadStartParams
  * @typedef {import("./app-server-protocol").Turn} Turn
  * @typedef {import("./app-server-protocol").UserInput} UserInput
- * @typedef {((update: string | { message: string, phase: string | null, threadId?: string | null, turnId?: string | null, stderrMessage?: string | null, logTitle?: string | null, logBody?: string | null }) => void)} ProgressReporter
+ * @typedef {((update: string | { message: string, phase: string | null, threadId?: string | null, turnId?: string | null, stderrMessage?: string | null, logTitle?: string | null, logBody?: string | null, touchedFiles?: string[] }) => void)} ProgressReporter
  * @typedef {{
  *   threadId: string,
  *   rootThreadId: string,
@@ -524,10 +524,12 @@ function applyTurnNotification(state, message) {
       }
       break;
     case "item/completed":
-      recordItem(state, message.params.item, "completed", message.params.threadId ?? null);
       {
-        const update = describeCompletedItem(state, message.params.item);
-        emitProgress(state.onProgress, update?.message, update?.phase ?? null);
+        const { item, threadId } = message.params;
+        recordItem(state, item, "completed", threadId ?? null);
+        const update = describeCompletedItem(state, item);
+        const files = item.type === "fileChange" ? { touchedFiles: collectTouchedFiles([item]) } : {};
+        emitProgress(state.onProgress, update?.message, update?.phase ?? null, files);
       }
       break;
     case "error":

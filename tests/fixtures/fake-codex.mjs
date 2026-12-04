@@ -94,6 +94,13 @@ lines.on("line", async (line) => {
             item
           }
         });
+        if (process.env.TEST_CODEX_HOLD_AFTER_WRITE) {
+          heldTurn = { threadId: params.threadId, turnId: turn.id };
+          turn.status = "inProgress";
+          send({ method: "turn/started", params: { threadId: params.threadId, turn } });
+          result = { turn };
+          break;
+        }
       }
       const reviewResponse = process.env.TEST_CODEX_REVIEW_RESPONSE;
       let text = "ALLOW: fixture response";

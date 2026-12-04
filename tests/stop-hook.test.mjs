@@ -15,7 +15,7 @@ function runHook(workspace, input, env) {
   return runScript(workspace, hookScript, [], { input: JSON.stringify(payload), env });
 }
 
-test("stop hook skips non-normal termination, active continuation, non-idle turns and disabled gate", (t) => {
+test("stop hook skips non-normal termination, non-idle turns and disabled gate", (t) => {
   const workspace = makeWorkspace(t);
   assert.deepEqual(jsonOutput(runHook(workspace, {})), {});
   setConfig(workspace.cwd, "stopReviewGate", true);
@@ -23,7 +23,6 @@ test("stop hook skips non-normal termination, active continuation, non-idle turn
     { terminationReason: "USER_CANCELED" },
     { terminationReason: "ERROR" },
     { terminationReason: "MAX_INVOCATIONS" },
-    { continuationActive: true },
     { fullyIdle: false }
   ]) {
     const result = runHook(workspace, input);
@@ -172,6 +171,37 @@ test("Codex writes without a reported file are left to manual review", (t) => {
   assert.equal(listJobs(ws.cwd).filter(({ kind }) => kind === "stop-review").length, 0);
 });
 
+test("Stop reviews a cancelled write task's reported changes once", async (t) => {
+  const ws = makeWorkspace(t);
+  setConfig(ws.cwd, "stopReviewGate", true);
+  const release = path.join(ws.root, "write-release");
+  const edited = path.join(ws.cwd, "partial.js");
+  fs.writeFileSync(release, "");
+  const request = "Write the fixture file";
+  const env = {
+    TEST_CODEX_WRITE_RELEASE: release,
+    TEST_CODEX_WRITE_FILE: edited,
+    TEST_CODEX_HOLD_AFTER_WRITE: "1"
+  };
+  const { jobId } = jsonOutput(runCli(ws, [
+    "task", "--session-id", "current", "--background", "--write", "--json", "--", request
+  ], { env }));
+  await waitUntil(() => listJobs(ws.cwd).some((job) => job.id === jobId && job.turnId));
+  const cancelled = jsonOutput(runCli(ws, ["cancel", "--session-id", "current", "--json", jobId]));
+  assert.equal(cancelled.turnInterrupted, true);
+  assert.equal(listJobs(ws.cwd).find((job) => job.id === jobId).status, "cancelled");
+  assert.equal(fs.readFileSync(edited, "utf8"), "Written by Codex\n");
+
+  const stop = (conversationId) => jsonOutput(runHook(ws, { conversationId }));
+  stop("another-chat");
+  assert.equal(listJobs(ws.cwd).filter(({ kind }) => kind === "stop-review").length, 0);
+  stop("current");
+  stop("current");
+  const reviews = readTrace(ws).filter(({ method, params }) => method === "turn/start" && params.input[0].text !== request);
+  assert.equal(reviews.length, 1);
+  assert.match(reviews[0].params.input[0].text, /Write the fixture file[\s\S]*partial\.js/);
+});
+
 test("a queued review from the old tool hook retains its request when the job finishes", (t) => {
   const ws = makeWorkspace(t);
   setConfig(ws.cwd, "stopReviewGate", true);
@@ -227,14 +257,16 @@ test("Stop retains the original edits across failures and blocks until review al
   const blocked = jsonOutput(stop(followUp.content, env));
   assert.equal(blocked.decision, "continue");
   assert.match(blocked.reason, /fixture finding/);
-  assert.deepEqual(jsonOutput(stop(followUp.content, env, { continuationActive: true })), {});
+  const unresolved = stop(followUp.content, env, { continuationActive: true });
+  assert.deepEqual(jsonOutput(unresolved), {});
+  assert.match(unresolved.stderr, /fixture finding/);
   assert.deepEqual(jsonOutput(stop(followUp.content, env)), blocked);
 
   fs.writeFileSync(responseFile, "ALLOW: fixture resolved");
-  assert.deepEqual(jsonOutput(stop(followUp.content, env)), {});
+  assert.deepEqual(jsonOutput(stop(followUp.content, env, { continuationActive: true })), {});
   assert.deepEqual(jsonOutput(stop(followUp.content, env)), {});
   const prompts = readTrace(ws).filter(({ method }) => method === "turn/start").map((event) => event.params.input[0].text);
-  assert.equal(prompts.length, 4);
+  assert.equal(prompts.length, 5);
   for (const prompt of prompts) {
     assert.match(prompt, /Fix the settlement code/);
     assert.match(prompt, /settlement\.js/);

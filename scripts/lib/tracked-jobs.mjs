@@ -18,7 +18,8 @@ function normalizeProgressEvent(value) {
       turnId: typeof value.turnId === "string" && value.turnId.trim() ? value.turnId.trim() : null,
       stderrMessage: value.stderrMessage == null ? null : String(value.stderrMessage).trim(),
       logTitle: typeof value.logTitle === "string" && value.logTitle.trim() ? value.logTitle.trim() : null,
-      logBody: value.logBody == null ? null : String(value.logBody).trimEnd()
+      logBody: value.logBody == null ? null : String(value.logBody).trimEnd(),
+      touchedFiles: Array.isArray(value.touchedFiles) ? value.touchedFiles : []
     };
   }
 
@@ -29,7 +30,8 @@ function normalizeProgressEvent(value) {
     turnId: null,
     stderrMessage: String(value ?? "").trim(),
     logTitle: null,
-    logBody: null
+    logBody: null,
+    touchedFiles: []
   };
 }
 
@@ -95,11 +97,19 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
       changed = true;
     }
 
-    if (!changed) {
+    if (!changed && !normalized.touchedFiles.length) {
       return;
     }
 
-    transitionJob(workspaceRoot, jobId, (job) => job?.status === "running" ? patch : null);
+    transitionJob(workspaceRoot, jobId, (job) => {
+      if (job?.status !== "running") return null;
+      // Save review evidence before the turn or its worker can be interrupted.
+      if (job.write && job.sessionId && normalized.touchedFiles.length) {
+        const files = new Set([...(job.reviewFiles ?? []), ...normalized.touchedFiles]);
+        if (files.size !== (job.reviewFiles?.length ?? 0)) return { ...patch, reviewFiles: [...files] };
+      }
+      return changed ? patch : null;
+    });
   };
 }
 
@@ -110,13 +120,13 @@ export function createProgressReporter({ stderr = false, logFile = null, onEvent
 
   return (eventOrMessage) => {
     const event = normalizeProgressEvent(eventOrMessage);
+    onEvent?.(event);
     const stderrMessage = event.stderrMessage ?? event.message;
     if (stderr && stderrMessage) {
       process.stderr.write(`[codex] ${stderrMessage}\n`);
     }
     appendLogLine(logFile, event.message);
     appendLogBlock(logFile, event.logTitle, event.logBody);
-    onEvent?.(event);
   };
 }
 

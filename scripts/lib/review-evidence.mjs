@@ -36,7 +36,8 @@ export function saveReviewEvidence(file, evidence) {
 }
 
 export function jobReviewEdit(workspace, job, legacyEdit) {
-  const files = (job.result?.touchedFiles ?? []).map((name) => relativeFile(workspace, workspace, name)).filter(Boolean);
+  const reportedFiles = [...(job.reviewFiles ?? []), ...(job.result?.touchedFiles ?? [])];
+  const files = [...new Set(reportedFiles.map((name) => relativeFile(workspace, workspace, name)).filter(Boolean))];
   if (!files.length) return null;
 
   const request = legacyEdit?.request || job.request?.prompt || (job.request?.resumeLast ? DEFAULT_CONTINUE_PROMPT : undefined);

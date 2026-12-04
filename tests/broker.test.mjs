@@ -10,7 +10,7 @@ import { createBrokerEndpoint, parseBrokerEndpoint } from "../scripts/lib/broker
 import { ensureBrokerSession, loadBrokerSession, waitForBrokerEndpoint } from "../scripts/lib/broker-lifecycle.mjs";
 import { brokerScript, jsonOutput, makeWorkspace, readTrace, runCli, waitUntil } from "./fixtures/workspace.mjs";
 
-async function startBroker(t, workspace, { args = [], env = {} } = {}) {
+function startBroker(t, workspace, { args = [], env = {} } = {}) {
   const endpoint = createBrokerEndpoint(workspace.root);
   const pidFile = path.join(workspace.root, "broker.pid");
   const child = spawn(process.execPath, [
@@ -23,14 +23,12 @@ async function startBroker(t, workspace, { args = [], env = {} } = {}) {
     child.kill();
     await exit;
   });
-  assert.equal(await waitForBrokerEndpoint(endpoint, 4000), true, stderr);
-  assert.equal(Number(fs.readFileSync(pidFile, "utf8")), child.pid);
-  return { endpoint, pidFile, child, exit };
+  return { endpoint, pidFile, child, exit, stderr: () => stderr };
 }
 
 async function assertCleanExit(broker) {
   await waitUntil(() => broker.child.exitCode !== null || broker.child.signalCode !== null);
-  assert.deepEqual(await broker.exit, [0, null]);
+  assert.deepEqual(await broker.exit, [0, null], broker.stderr());
   assert.equal(fs.existsSync(broker.pidFile), false);
   const target = parseBrokerEndpoint(broker.endpoint);
   if (target.kind === "unix") {
@@ -40,28 +38,33 @@ async function assertCleanExit(broker) {
 
 test("broker honors the CLI idle timeout and cleans its endpoint and PID", async (t) => {
   const workspace = makeWorkspace(t);
-  const broker = await startBroker(t, workspace, {
+  const broker = startBroker(t, workspace, {
     args: ["--idle-timeout-ms", "200"],
     env: { CODEX_COMPANION_BROKER_IDLE_TIMEOUT_MS: "0" }
   });
+  // An idle broker may already have exited when the test process is scheduled.
   await assertCleanExit(broker);
+  assert.ok(readTrace(workspace).some(({ method }) => method === "initialize"));
 });
 
 test("broker stays up with an open client or request and starts its environment-configured idle timer afterwards", async (t) => {
   const workspace = makeWorkspace(t);
-  const broker = await startBroker(t, workspace, {
-    env: { CODEX_COMPANION_BROKER_IDLE_TIMEOUT_MS: "200" }
+  const idleTimeoutMs = 1000;
+  const broker = startBroker(t, workspace, {
+    env: { CODEX_COMPANION_BROKER_IDLE_TIMEOUT_MS: String(idleTimeoutMs) }
   });
+  await waitUntil(() => fs.existsSync(broker.pidFile));
   const socket = net.createConnection({ path: parseBrokerEndpoint(broker.endpoint).path });
   t.after(() => socket.destroy());
   await once(socket, "connect");
-  await delay(300);
+  assert.equal(Number(fs.readFileSync(broker.pidFile, "utf8")), broker.child.pid);
+  await delay(idleTimeoutMs + 100);
   assert.equal(broker.child.exitCode, null);
   const releaseFile = path.join(workspace.root, "release");
   socket.write(JSON.stringify({ id: 1, method: "test/hold", params: { releaseFile } }) + "\n");
   await waitUntil(() => readTrace(workspace).some(({ method }) => method === "test/hold"));
   socket.destroy();
-  await delay(300);
+  await delay(idleTimeoutMs + 100);
   assert.equal(broker.child.exitCode, null);
   fs.writeFileSync(releaseFile, "");
   await assertCleanExit(broker);
