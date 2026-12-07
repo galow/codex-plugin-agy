@@ -27,6 +27,7 @@ import { collectReviewContext, ensureGitRepository, resolveReviewTarget } from "
 import { binaryAvailable, terminateProcessTree } from "./lib/process.mjs";
 import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
 import {
+  cancelledJobPatch,
   generateJobId,
   getConfig,
   isActiveJob,
@@ -318,21 +319,12 @@ async function waitForSingleJobSnapshot(cwd, reference, options = {}) {
   };
 }
 
-function resolveLatestTrackedTaskThread(cwd, options = {}) {
+function getTaskResumeState(cwd, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   const jobs = sortJobsNewestFirst(listJobs(workspaceRoot)).filter((job) => job.id !== options.excludeJobId);
   const visibleJobs = filterJobsForCurrentSession(jobs, options);
-  const activeTask = visibleJobs.find((job) => isUserTask(job) && isActiveJob(job));
-  if (activeTask) {
-    throw new Error(`Task ${activeTask.id} is still running. Use /codex-status before continuing it.`);
-  }
-
-  const trackedTask = visibleJobs.find(isResumableTask);
-  if (trackedTask) {
-    return { id: trackedTask.threadId };
-  }
-
-  return null;
+  const activeTask = visibleJobs.find((job) => isUserTask(job) && isActiveJob(job)) ?? null;
+  return { activeTask, candidate: activeTask ? null : visibleJobs.find(isResumableTask) ?? null };
 }
 
 async function executeReviewRun(request) {
@@ -350,6 +342,7 @@ async function executeReviewRun(request) {
     const result = await runAppServerReview(request.cwd, {
       target: reviewTarget,
       model: request.model,
+        onDirectProcessGroup: request.onDirectProcessGroup,
       onProgress: request.onProgress
     });
     const payload = {
@@ -393,6 +386,7 @@ async function executeReviewRun(request) {
     model: request.model,
     sandbox: "read-only",
     outputSchema: readOutputSchema(REVIEW_SCHEMA),
+    onDirectProcessGroup: request.onDirectProcessGroup,
     onProgress: request.onProgress
   });
   const parsed = parseStructuredOutput(result.finalMessage, {
@@ -450,14 +444,17 @@ async function executeTaskRun(request) {
 
   let resumeThreadId = null;
   if (request.resumeLast) {
-    const latestThread = resolveLatestTrackedTaskThread(workspaceRoot, {
+    const { activeTask, candidate } = getTaskResumeState(workspaceRoot, {
       excludeJobId: request.jobId,
       sessionId: request.sessionId
     });
-    if (!latestThread) {
+    if (activeTask) {
+      throw new Error(`Task ${activeTask.id} is still running. Use /codex-status before continuing it.`);
+    }
+    if (!candidate) {
       throw new Error("No previous Codex task thread was found for this repository.");
     }
-    resumeThreadId = latestThread.id;
+    resumeThreadId = candidate.threadId;
   }
 
   if (!request.prompt && !resumeThreadId) {
@@ -471,9 +468,12 @@ async function executeTaskRun(request) {
     model: request.model,
     effort: request.effort,
     sandbox: request.write ? "workspace-write" : "read-only",
+    onDirectProcessGroup: request.onDirectProcessGroup,
     onProgress: request.onProgress,
-    persistThread: !request.stopReview,
-    threadName: resumeThreadId || request.stopReview ? null : buildPersistentTaskThreadName(request.prompt || DEFAULT_CONTINUE_PROMPT)
+    persistThread: true,
+    threadName: request.stopReview ? STOP_REVIEW_TITLE : (
+      resumeThreadId ? null : buildPersistentTaskThreadName(request.prompt || DEFAULT_CONTINUE_PROMPT)
+    )
   });
 
   const rawOutput = typeof result.finalMessage === "string" ? result.finalMessage : "";
@@ -610,7 +610,14 @@ async function runForegroundCommand(job, runner, options = {}) {
     if (!options.json && !job.sessionId) {
       process.stderr.write(`[codex] Job ID: ${job.id}\n`);
     }
-    return runner(progress);
+    return runner(progress, (pid) => {
+      const tracked = transitionJob(job.workspaceRoot, job.id, (previous) => {
+        if (previous?.status !== "running") return null;
+        if (pid && previous.phase === "cancelling") return null;
+        return previous.directProcessGroup || pid ? { directProcessGroup: pid } : null;
+      });
+      if (pid && !tracked) throw new Error("Cancelled by user.");
+    });
   }, { logFile });
   outputResult(options.json ? { ...execution.payload, jobId: job.id } : execution.rendered, options.json);
   if (execution.exitStatus !== 0) {
@@ -694,7 +701,7 @@ async function handleReviewCommand(argv, config) {
   });
   await runForegroundCommand(
     job,
-    (progress) =>
+    (progress, onDirectProcessGroup) =>
       executeReviewRun({
         cwd,
         base: options.base,
@@ -702,6 +709,7 @@ async function handleReviewCommand(argv, config) {
         model: options.model,
         focusText,
         reviewName: config.reviewName,
+        onDirectProcessGroup,
         onProgress: progress
       }),
     { json: options.json }
@@ -746,6 +754,7 @@ async function handleTask(argv, stopReview = false) {
     stopReview
   });
   const job = buildTaskJob(workspaceRoot, taskMetadata, write, sessionId);
+  if (stopReview) job.persistThread = true;
   const request = { cwd, model, effort, prompt, write, resumeLast, jobId: job.id, sessionId, stopReview };
   if (!stopReview && write && sessionId && getConfig(workspaceRoot).stopReviewGate) {
     job.reviewRequested = true;
@@ -762,7 +771,7 @@ async function handleTask(argv, stopReview = false) {
 
   await runForegroundCommand(
     job,
-    (progress) => executeTaskRun({ ...request, onProgress: progress }),
+    (progress, onDirectProcessGroup) => executeTaskRun({ ...request, onProgress: progress, onDirectProcessGroup }),
     { json: options.json }
   );
 }
@@ -867,10 +876,8 @@ function handleTaskResumeCandidate(argv) {
   });
 
   const cwd = resolveCommandCwd(options);
-  const workspaceRoot = resolveCommandWorkspace(options);
   const sessionId = getCurrentSessionId({ sessionId: options["session-id"] });
-  const jobs = filterJobsForCurrentSession(sortJobsNewestFirst(listJobs(workspaceRoot)), { sessionId });
-  const candidate = jobs.find(isResumableTask);
+  const { activeTask, candidate } = getTaskResumeState(cwd, { sessionId });
 
   const payload = {
     available: Boolean(candidate),
@@ -889,9 +896,9 @@ function handleTaskResumeCandidate(argv) {
           }
   };
 
-  const rendered = candidate
-    ? `Resumable task found: ${candidate.id} (${candidate.status}).\n`
-    : "No resumable task found for this session.\n";
+  let rendered = "No resumable task found for this session.\n";
+  if (activeTask) rendered = `Task ${activeTask.id} is still running.\n`;
+  if (candidate) rendered = `Resumable task found: ${candidate.id} (${candidate.status}).\n`;
   outputCommandResult(payload, rendered, options.json);
 }
 
@@ -904,17 +911,22 @@ async function handleCancel(argv) {
   const cwd = resolveCommandCwd(options);
   const reference = positionals[0] ?? "";
   const { workspaceRoot, job } = resolveCancelableJob(cwd, reference, { sessionId: options["session-id"] });
-  let running;
-  const nextJob = transitionJob(workspaceRoot, job.id, (previous) => {
-    if (!previous || !isActiveJob(previous)) return null;
-    running = previous;
-    const completedAt = nowIso();
-    return { status: "cancelled", phase: "cancelled", pid: null, cancelledAt: completedAt, completedAt, errorMessage: "Cancelled by user." };
-  });
-  if (!nextJob) throw new Error(`Job ${job.id} is already finished.`);
-  const { threadId, turnId } = running;
+  // Reserve the cancellation before waiting for the broker. A queued worker
+  // cannot start, and an active worker can still save its file-change evidence.
+  const pending = transitionJob(workspaceRoot, job.id, (previous) =>
+    previous && isActiveJob(previous) ? { phase: "cancelling" } : null);
+  if (!pending) throw new Error(`Job ${job.id} is already finished.`);
+  const { threadId, turnId } = pending;
 
-  const interrupt = await interruptAppServerTurn(cwd, { threadId, turnId });
+  const interrupt = await interruptAppServerTurn(cwd, pending.directProcessGroup ? {} : { threadId, turnId });
+  const nextJob = transitionJob(workspaceRoot, job.id, (previous) => {
+    if (previous?.phase !== "cancelling") return null;
+    terminateProcessTree(previous.directProcessGroup);
+    terminateProcessTree(previous.pid);
+    return cancelledJobPatch();
+  }) ?? readStoredJob(workspaceRoot, job.id);
+  if (nextJob?.status !== "cancelled") throw new Error(`Could not cancel job ${job.id}.`);
+
   if (interrupt.attempted) {
     appendLogLine(
       job.logFile,
@@ -924,7 +936,6 @@ async function handleCancel(argv) {
     );
   }
 
-  terminateProcessTree(running.pid ?? Number.NaN);
   appendLogLine(job.logFile, "Cancelled by user.");
 
   const payload = {

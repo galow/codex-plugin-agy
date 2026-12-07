@@ -54,6 +54,7 @@ export interface CodexAppServerClientOptions {
   brokerEndpoint?: string;
   disableBroker?: boolean;
   reuseExistingBroker?: boolean;
+  onDirectProcessGroup?: (pid: number | null) => void;
   idleTimeoutMs?: number;
 }
 

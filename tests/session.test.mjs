@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { listJobs, upsertJob } from "../scripts/lib/state.mjs";
-import { jsonOutput, makeWorkspace, readTrace, runCli, waitUntil } from "./fixtures/workspace.mjs";
+import { companionScript, jsonOutput, makeWorkspace, readTrace, runCli, waitUntil } from "./fixtures/workspace.mjs";
 
 const inheritedSession = { env: { CODEX_COMPANION_SESSION_ID: "other" } };
 
@@ -38,16 +39,62 @@ test("job operations scope listing, references, resume candidates and cancellati
 
   const resume = jsonOutput(scoped("task-resume-candidate"));
   assert.equal(resume.sessionId, "current");
-  assert.equal(resume.candidate.id, finished);
-  assert.equal(resume.candidate.threadId, "thread-current");
-  assert.equal(jsonOutput(runCli(workspace, ["task-resume-candidate", "--json"], inheritedSession)).candidate.id, otherFinished);
+  assert.equal(resume.available, false);
+  assert.equal(resume.candidate, null);
+  assert.match(scoped("task", "--resume").stderr, /still running/);
+  assert.equal(jsonOutput(runCli(workspace, ["task-resume-candidate", "--json"], inheritedSession)).candidate, null);
   assert.equal(jsonOutput(runCli(workspace, ["status", "--json"], inheritedSession)).running[0].id, otherActive);
 
   assert.equal(scoped("cancel", otherActive).status, 1);
   assert.equal(jsonOutput(scoped("cancel")).jobId, active);
   assert.equal(listJobs(workspace.cwd).find(({ id }) => id === active).status, "cancelled");
   assert.equal(listJobs(workspace.cwd).find(({ id }) => id === otherActive).status, "queued");
+  const ready = jsonOutput(scoped("task-resume-candidate"));
+  assert.equal(ready.available, true);
+  assert.equal(ready.candidate.id, finished);
+  assert.equal(ready.candidate.threadId, "thread-current");
   assert.equal(jsonOutput(runCli(workspace, ["cancel", "--json"], inheritedSession)).jobId, otherActive);
+});
+
+test("cancel terminates a foreground worker and its dedicated App Server before a delayed write", {
+  skip: process.platform === "win32",
+  timeout: 15000
+}, async (t) => {
+  const ws = makeWorkspace(t);
+  const session = ["--session-id", "current", "--json"];
+  const active = jsonOutput(runCli(ws, ["task", ...session, "--background", "--", "Hold the fixture turn"]));
+  await waitUntil(() => readTrace(ws).some(({ method }) => method === "turn/start"));
+
+  const file = path.join(ws.cwd, "should-not-be-written.js");
+  const release = path.join(ws.root, "release");
+  const stopped = path.join(ws.root, "stopped");
+  const foreground = spawn(process.execPath, [
+    companionScript, "task", ...session, "--write", "--", "Write the fixture file"
+  ], {
+    cwd: ws.cwd,
+    env: { ...ws.env, TEST_CODEX_WRITE_FILE: file, TEST_CODEX_WRITE_RELEASE: release, TEST_CODEX_STOPPED_FILE: stopped },
+    stdio: "ignore"
+  });
+  const exited = once(foreground, "exit");
+  try {
+    await waitUntil(() => readTrace(ws).filter(({ method }) => method === "turn/start").length === 2);
+    const { running } = jsonOutput(runCli(ws, ["status", ...session]));
+    const job = running.find(({ id }) => id !== active.jobId);
+    assert.ok(job.directProcessGroup);
+
+    const cancelled = jsonOutput(runCli(ws, ["cancel", ...session, job.id]));
+    assert.equal(cancelled.status, "cancelled");
+    assert.equal(cancelled.turnInterruptAttempted, false);
+    await waitUntil(() => fs.existsSync(stopped));
+    fs.writeFileSync(release, "");
+    assert.deepEqual(await exited, [null, "SIGTERM"]);
+    assert.equal(fs.existsSync(file), false);
+    assert.equal(listJobs(ws.cwd).find(({ id }) => id === job.id).status, "cancelled");
+    assert.equal(listJobs(ws.cwd).find(({ id }) => id === active.jobId).status, "running");
+  } finally {
+    if (foreground.exitCode === null && foreground.signalCode === null) foreground.kill();
+    runCli(ws, ["cancel", ...session, active.jobId]);
+  }
 });
 
 test("foreground resume records the explicit session and picks its thread", (t) => {

@@ -27,6 +27,13 @@ export function isResumableTask(job) {
   return isUserTask(job) && Boolean(job.threadId) && !isActiveJob(job);
 }
 
+export function cancelledJobPatch(completedAt = new Date().toISOString()) {
+  return {
+    status: "cancelled", phase: "cancelled", pid: null, directProcessGroup: null, cancelledAt: completedAt, completedAt,
+    errorMessage: "Cancelled by user."
+  };
+}
+
 function isOwnedDirectory(stat, uid) {
   return stat?.isDirectory() && (uid === undefined || stat.uid === uid);
 }
@@ -104,10 +111,11 @@ function jobSummaries(jobsDir) {
     if (!job || typeof job !== "object" || Array.isArray(job)) continue;
     if (isActiveJob(job) && hasExited(job.pid)) {
       const timestamp = new Date().toISOString();
-      Object.assign(job, {
-        status: "failed", phase: "failed", pid: null, completedAt: timestamp, updatedAt: timestamp,
+      const patch = job.phase === "cancelling" ? cancelledJobPatch(timestamp) : {
+        status: "failed", phase: "failed", pid: null, completedAt: timestamp,
         errorMessage: "Codex worker exited before recording a result."
-      });
+      };
+      Object.assign(job, patch, { updatedAt: timestamp });
       atomicWriteJson(file, job);
     }
     const { request, rendered, result, reviewFiles, ...summary } = job;

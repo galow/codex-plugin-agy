@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import process from "node:process";
 
-import { resolveJobLogFile, transitionJob } from "./state.mjs";
+import { cancelledJobPatch, resolveJobLogFile, transitionJob } from "./state.mjs";
 
 export const SESSION_ID_ENV = "CODEX_COMPANION_SESSION_ID";
 
@@ -103,6 +103,7 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
 
     transitionJob(workspaceRoot, jobId, (job) => {
       if (job?.status !== "running") return null;
+      if (job.phase === "cancelling") delete patch.phase;
       // Save review evidence before the turn or its worker can be interrupted.
       if (job.write && job.sessionId && normalized.touchedFiles.length) {
         const files = new Set([...(job.reviewFiles ?? []), ...normalized.touchedFiles]);
@@ -135,7 +136,7 @@ export async function runTrackedJob(job, runner, options = {}) {
   const logFile = options.logFile ?? job.logFile ?? null;
   const running = transitionJob(workspaceRoot, id, (previous) => {
     if (options.queued && !previous) return null;
-    if (previous && previous.status !== "queued") return null;
+    if (previous && (previous.status !== "queued" || previous.phase === "cancelling")) return null;
     return { ...job, status: "running", startedAt: nowIso(), phase: "starting", pid: process.pid, logFile };
   });
   if (!running) throw new Error(`Job ${id} is no longer queued.`);
@@ -143,24 +144,31 @@ export async function runTrackedJob(job, runner, options = {}) {
   try {
     const execution = await runner();
     const status = execution.exitStatus === 0 ? "completed" : "failed";
-    const completed = transitionJob(workspaceRoot, id, (previous) => previous?.status === "running" ? {
-      status,
-      threadId: execution.threadId ?? null,
-      turnId: execution.turnId ?? null,
-      summary: execution.summary,
-      phase: status === "completed" ? "done" : "failed",
-      pid: null,
-      completedAt: nowIso(),
-      result: execution.payload,
-      rendered: execution.rendered
-    } : null);
-    if (completed) appendLogBlock(logFile, "Final output", execution.rendered);
+    const completed = transitionJob(workspaceRoot, id, (previous) => {
+      if (previous?.status !== "running") return null;
+      if (previous.phase === "cancelling") return cancelledJobPatch();
+      return {
+        status,
+        threadId: execution.threadId ?? null,
+        turnId: execution.turnId ?? null,
+        summary: execution.summary,
+        phase: status === "completed" ? "done" : "failed",
+        pid: null,
+        completedAt: nowIso(),
+        result: execution.payload,
+        rendered: execution.rendered
+      };
+    });
+    if (!completed || completed.status === "cancelled") throw new Error("Cancelled by user.");
+    appendLogBlock(logFile, "Final output", execution.rendered);
     return execution;
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : String(error);
-    transitionJob(workspaceRoot, id, (previous) => previous?.status === "running" ? {
-      status: "failed", phase: "failed", errorMessage, pid: null, completedAt: nowIso()
-    } : null);
+    transitionJob(workspaceRoot, id, (previous) => {
+      if (previous?.status !== "running") return null;
+      if (previous.phase === "cancelling") return cancelledJobPatch();
+      return { status: "failed", phase: "failed", errorMessage, pid: null, completedAt: nowIso() };
+    });
     throw error;
   }
 }

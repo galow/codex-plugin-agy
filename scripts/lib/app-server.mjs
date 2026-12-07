@@ -188,10 +188,12 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
   }
 
   async initialize() {
+    const trackGroup = process.platform !== "win32" && this.options.onDirectProcessGroup;
     this.proc = spawn("codex", ["app-server"], {
       cwd: this.cwd,
       env: this.options.env ?? process.env,
       stdio: ["pipe", "pipe", "pipe"],
+      detached: Boolean(trackGroup),
       shell: process.platform === "win32" ? (process.env.SHELL || true) : false,
       windowsHide: true
     });
@@ -223,11 +225,34 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
       this.handleLine(line);
     });
 
-    await this.request("initialize", {
-      clientInfo: this.options.clientInfo ?? DEFAULT_CLIENT_INFO,
-      capabilities: this.options.capabilities ?? DEFAULT_CAPABILITIES
-    });
-    this.notify("initialized", {});
+    if (trackGroup && this.proc.pid) {
+      const pid = this.proc.pid;
+      const stopGroup = () => {
+        try { terminateProcessTree(pid); } catch {}
+      };
+      const forwardSignal = (signal) => {
+        stopGroup();
+        process.kill(process.pid, signal);
+      };
+      process.once("SIGINT", forwardSignal);
+      process.once("SIGTERM", forwardSignal);
+      this.proc.once("exit", () => {
+        process.removeListener("SIGINT", forwardSignal);
+        process.removeListener("SIGTERM", forwardSignal);
+      });
+    }
+
+    try {
+      if (trackGroup && this.proc.pid) trackGroup(this.proc.pid);
+      await this.request("initialize", {
+        clientInfo: this.options.clientInfo ?? DEFAULT_CLIENT_INFO,
+        capabilities: this.options.capabilities ?? DEFAULT_CAPABILITIES
+      });
+      this.notify("initialized", {});
+    } catch (error) {
+      await this.close();
+      throw error;
+    }
   }
 
   async close() {
@@ -246,10 +271,8 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
       this.proc.stdin.end();
       setTimeout(() => {
         if (this.proc && !this.proc.killed && this.proc.exitCode === null) {
-          // On Windows with shell: true, the direct child is cmd.exe.
-          // Use terminateProcessTree to kill the entire tree including
-          // the grandchild node process.
-          if (process.platform === "win32") {
+          // Stop the Windows shell's tree or the foreground server's own group.
+          if (process.platform === "win32" || this.options.onDirectProcessGroup) {
             try {
               terminateProcessTree(this.proc.pid);
             } catch {

@@ -608,10 +608,11 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
   }
 }
 
-async function withAppServer(cwd, fn) {
+async function withAppServer(cwd, options, fn) {
+  const { onDirectProcessGroup } = options;
   let client = null;
   try {
-    client = await CodexAppServerClient.connect(cwd);
+    client = await CodexAppServerClient.connect(cwd, { onDirectProcessGroup });
     const result = await fn(client);
     await client.close();
     return result;
@@ -630,12 +631,14 @@ async function withAppServer(cwd, fn) {
       throw error;
     }
 
-    const directClient = await CodexAppServerClient.connect(cwd, { disableBroker: true });
+    const directClient = await CodexAppServerClient.connect(cwd, { disableBroker: true, onDirectProcessGroup });
     try {
       return await fn(directClient);
     } finally {
       await directClient.close();
     }
+  } finally {
+    onDirectProcessGroup?.(null);
   }
 }
 
@@ -915,7 +918,7 @@ export async function runAppServerReview(cwd, options = {}) {
     throw new Error("Codex CLI is not installed or is missing required runtime support. Install it with `npm install -g @openai/codex`, then rerun `/codex-setup`.");
   }
 
-  return withAppServer(cwd, async (client) => {
+  return withAppServer(cwd, options, async (client) => {
     emitProgress(options.onProgress, "Starting Codex review thread.", "starting");
     const thread = await startThread(client, cwd, {
       model: options.model,
@@ -971,7 +974,7 @@ export async function runAppServerTurn(cwd, options = {}) {
     throw new Error("Codex CLI is not installed or is missing required runtime support. Install it with `npm install -g @openai/codex`, then rerun `/codex-setup`.");
   }
 
-  return withAppServer(cwd, async (client) => {
+  return withAppServer(cwd, options, async (client) => {
     let threadId;
 
     if (options.resumeThreadId) {

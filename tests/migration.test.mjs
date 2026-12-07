@@ -94,8 +94,19 @@ test("stop reviews and legacy stop jobs cannot displace the user thread", (t) =>
   });
   const transcriptPath = writeTranscript(ws, [{ type: "USER_INPUT", step_index: 0, created_at: "2026-01-01T00:00:00Z", content: request }]);
   jsonOutput(runScript(ws, hookScript, [], { input: JSON.stringify({ cwd: ws.cwd, conversationId: "A", transcriptPath, lastUserInput: request }) }));
-  assert.equal(listJobs(ws.cwd)[0].jobClass, "review");
-  assert.equal(readTrace(ws).find((event) => event.method === "thread/start").params.ephemeral, true);
+  const review = listJobs(ws.cwd)[0];
+  assert.equal(review.jobClass, "review");
+  assert.equal(readTrace(ws).find((event) => event.method === "thread/start").params.ephemeral, false);
+  assert.match(runCli(ws, ["result", "--session-id", "A", review.id]).stdout, /Resume in Codex: codex resume new-thread/);
+  upsertJob(ws.cwd, {
+    id: "ephemeral-stop", kind: "stop-review", jobClass: "review", status: "completed", sessionId: "A",
+    threadId: "ephemeral-thread", rendered: "ALLOW: previous review"
+  });
+  for (const command of ["status", "result"]) {
+    const output = runCli(ws, [command, "--session-id", "A", "ephemeral-stop"]);
+    assert.equal(output.status, 0, output.stderr);
+    assert.doesNotMatch(output.stdout, /codex resume/);
+  }
   for (const status of ["running", "completed"]) {
     upsertJob(ws.cwd, { id: "legacy-" + status, title: "Codex Stop Gate Review", jobClass: "task", status, sessionId: "A", threadId: "old-gate" });
   }

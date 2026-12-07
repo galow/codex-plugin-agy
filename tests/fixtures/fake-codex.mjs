@@ -13,6 +13,12 @@ if (process.argv.includes("--version") || process.argv.includes("--help")) {
 const lines = readline.createInterface({ input: process.stdin });
 const send = (message) => console.log(JSON.stringify(message));
 let heldTurn = null;
+if (process.env.TEST_CODEX_STOPPED_FILE) {
+  process.once("SIGTERM", () => {
+    fs.writeFileSync(process.env.TEST_CODEX_STOPPED_FILE, "");
+    process.exit(0);
+  });
+}
 
 lines.on("line", async (line) => {
   const { id, method, params } = JSON.parse(line);

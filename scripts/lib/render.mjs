@@ -101,7 +101,8 @@ function escapeMarkdownCell(value) {
 }
 
 function formatCodexResumeCommand(job) {
-  if (!job?.threadId) {
+  // Stop reviews created by older versions were ephemeral.
+  if (!job?.threadId || (job.kind === "stop-review" && !job.persistThread)) {
     return null;
   }
   return `codex resume ${job.threadId}`;
@@ -390,33 +391,20 @@ export function renderJobStatusReport(job) {
 
 export function renderStoredJobResult(job, storedJob) {
   const threadId = storedJob?.threadId ?? job.threadId ?? null;
-  const resumeCommand = threadId ? `codex resume ${threadId}` : null;
-  if (isStructuredReviewStoredResult(storedJob) && storedJob?.rendered) {
-    const output = storedJob.rendered.endsWith("\n") ? storedJob.rendered : `${storedJob.rendered}\n`;
-    if (!threadId) {
-      return output;
-    }
-    return `${output}\nCodex session ID: ${threadId}\nResume in Codex: ${resumeCommand}\n`;
-  }
+  const resumeCommand = formatCodexResumeCommand({ ...job, ...storedJob, threadId });
+  const sessionDetails = threadId ? [`Codex session ID: ${threadId}`] : [];
+  if (resumeCommand) sessionDetails.push(`Resume in Codex: ${resumeCommand}`);
 
   const rawOutput =
     (typeof storedJob?.result?.rawOutput === "string" && storedJob.result.rawOutput) ||
     (typeof storedJob?.result?.codex?.stdout === "string" && storedJob.result.codex.stdout) ||
     "";
-  if (rawOutput) {
-    const output = rawOutput.endsWith("\n") ? rawOutput : `${rawOutput}\n`;
-    if (!threadId) {
-      return output;
-    }
-    return `${output}\nCodex session ID: ${threadId}\nResume in Codex: ${resumeCommand}\n`;
-  }
-
-  if (storedJob?.rendered) {
-    const output = storedJob.rendered.endsWith("\n") ? storedJob.rendered : `${storedJob.rendered}\n`;
-    if (!threadId) {
-      return output;
-    }
-    return `${output}\nCodex session ID: ${threadId}\nResume in Codex: ${resumeCommand}\n`;
+  const rendered = isStructuredReviewStoredResult(storedJob) && storedJob?.rendered
+    ? storedJob.rendered
+    : rawOutput || storedJob?.rendered;
+  if (rendered) {
+    const output = rendered.endsWith("\n") ? rendered : `${rendered}\n`;
+    return sessionDetails.length ? `${output}\n${sessionDetails.join("\n")}\n` : output;
   }
 
   const lines = [
@@ -426,10 +414,7 @@ export function renderStoredJobResult(job, storedJob) {
     `Status: ${job.status}`
   ];
 
-  if (threadId) {
-    lines.push(`Codex session ID: ${threadId}`);
-    lines.push(`Resume in Codex: ${resumeCommand}`);
-  }
+  lines.push(...sessionDetails);
 
   if (job.summary) {
     lines.push(`Summary: ${job.summary}`);
