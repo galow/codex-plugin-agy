@@ -7,7 +7,7 @@ import path from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { createBrokerEndpoint, parseBrokerEndpoint } from "../scripts/lib/broker-endpoint.mjs";
-import { ensureBrokerSession, loadBrokerSession, waitForBrokerEndpoint } from "../scripts/lib/broker-lifecycle.mjs";
+import { ensureBrokerSession, loadBrokerSession, saveBrokerSession, waitForBrokerEndpoint } from "../scripts/lib/broker-lifecycle.mjs";
 import { brokerScript, jsonOutput, makeWorkspace, readTrace, runCli, waitUntil } from "./fixtures/workspace.mjs";
 
 function startBroker(t, workspace, { args = [], env = {} } = {}) {
@@ -103,4 +103,19 @@ test("an idle broker's stale record is ignored in status and removed by shutdown
   assert.equal(jsonOutput(runCli(workspace, ["shutdown", "--json"])).stopped, false);
   assert.equal(loadBrokerSession(workspace.cwd), null);
   assert.equal(fs.existsSync(session.sessionDir), false);
+});
+
+test("status ignores a crashed broker even if its PID file remains", async (t) => {
+  const workspace = makeWorkspace(t);
+  const broker = startBroker(t, workspace, { args: ["--idle-timeout-ms", "0"] });
+  await waitUntil(() => fs.existsSync(broker.pidFile));
+  saveBrokerSession(workspace.cwd, { endpoint: broker.endpoint, pidFile: broker.pidFile, pid: broker.child.pid });
+  assert.equal(jsonOutput(runCli(workspace, ["status", "--json"])).sessionRuntime.mode, "shared");
+
+  assert.equal(broker.child.kill("SIGKILL"), true);
+  await broker.exit;
+  assert.equal(fs.existsSync(broker.pidFile), true);
+  const report = jsonOutput(runCli(workspace, ["status", "--json"]));
+  assert.equal(report.sessionRuntime.mode, "direct");
+  assert.equal(report.sessionRuntime.endpoint, null);
 });

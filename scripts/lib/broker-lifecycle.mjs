@@ -6,6 +6,7 @@ import process from "node:process";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createBrokerEndpoint, parseBrokerEndpoint } from "./broker-endpoint.mjs";
+import { hasExited } from "./process.mjs";
 import { tryDirectoryLock } from "./state-lock.mjs";
 import { resolveStateDir } from "./state.mjs";
 
@@ -100,7 +101,7 @@ function resolveBrokerStateFile(cwd) {
   return path.join(resolveStateDir(cwd), BROKER_STATE_FILE);
 }
 
-export function loadBrokerSession(cwd, { requirePidFile = false } = {}) {
+export function loadBrokerSession(cwd, { requireLivePid = false } = {}) {
   const stateFile = resolveBrokerStateFile(cwd);
   if (!fs.existsSync(stateFile)) {
     return null;
@@ -108,8 +109,9 @@ export function loadBrokerSession(cwd, { requirePidFile = false } = {}) {
 
   try {
     const session = JSON.parse(fs.readFileSync(stateFile, "utf8"));
-    if (requirePidFile && session?.pidFile && !fs.existsSync(session.pidFile)) {
-      return null;
+    if (requireLivePid && session?.pidFile) {
+      const pid = Number(fs.readFileSync(session.pidFile, "utf8").trim());
+      if (!Number.isInteger(pid) || pid <= 0 || hasExited(pid)) return null;
     }
     return session;
   } catch {
