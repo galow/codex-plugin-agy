@@ -4,7 +4,8 @@ import { once } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { listJobs, upsertJob } from "../scripts/lib/state.mjs";
+import { loadBrokerSession } from "../scripts/lib/broker-lifecycle.mjs";
+import { listJobs, resolveJobFile, upsertJob } from "../scripts/lib/state.mjs";
 import { companionScript, jsonOutput, makeWorkspace, readTrace, runCli, waitUntil } from "./fixtures/workspace.mjs";
 
 const inheritedSession = { env: { CODEX_COMPANION_SESSION_ID: "other" } };
@@ -54,6 +55,45 @@ test("job operations scope listing, references, resume candidates and cancellati
   assert.equal(ready.candidate.id, finished);
   assert.equal(ready.candidate.threadId, "thread-current");
   assert.equal(jsonOutput(runCli(workspace, ["cancel", "--json"], inheritedSession)).jobId, otherActive);
+});
+
+test("a corrupt record leaves other sessions' job commands usable", (t) => {
+  const ws = makeWorkspace(t);
+  const finished = seedTask(ws, "current", "completed");
+  const corrupt = resolveJobFile(ws.cwd, seedTask(ws, "other", "completed"));
+  const partialJson = '{"status":';
+  fs.writeFileSync(corrupt, partialJson);
+  const session = ["--session-id", "current", "--json"];
+
+  assert.equal(jsonOutput(runCli(ws, ["status", ...session])).latestFinished.id, finished);
+  assert.equal(jsonOutput(runCli(ws, ["result", finished, ...session])).storedJob.id, finished);
+  assert.equal(jsonOutput(runCli(ws, ["task-resume-candidate", ...session])).candidate.id, finished);
+  const executed = jsonOutput(runCli(ws, ["task", ...session, "--resume"]));
+  assert.equal(executed.threadId, "thread-current");
+  assert.equal(fs.readFileSync(corrupt, "utf8"), partialJson);
+});
+
+test("cancel falls back when the shared App Server never responds to the interrupt", { timeout: 15000 }, async (t) => {
+  const ws = makeWorkspace(t);
+  const session = ["--session-id", "current", "--json"];
+  const { jobId } = jsonOutput(runCli(ws, ["task", ...session, "--background", "--", "Hold the fixture turn"], {
+    env: { TEST_CODEX_IGNORE_INTERRUPT: "1" }
+  }));
+  const getJob = () => listJobs(ws.cwd).find(({ id }) => id === jobId);
+  await waitUntil(() => getJob()?.turnId);
+  const broker = loadBrokerSession(ws.cwd, { requireLivePid: true });
+  assert.ok(broker);
+
+  const cancelled = jsonOutput(runCli(ws, ["cancel", ...session, jobId]));
+  assert.equal(cancelled.status, "cancelled");
+  assert.equal(cancelled.turnInterruptAttempted, true);
+  assert.equal(cancelled.turnInterrupted, false);
+  assert.equal(getJob().status, "cancelled");
+  assert.match(fs.readFileSync(getJob().logFile, "utf8"), /Timed out waiting for the shared Codex broker/);
+
+  await waitUntil(() => !fs.existsSync(broker.pidFile));
+  assert.equal(readTrace(ws).filter(({ method }) => method === "turn/interrupt").length, 1);
+  assert.equal(jsonOutput(runCli(ws, ["task", ...session, "--", "Run after the broker recovers"])).status, 0);
 });
 
 test("cancel terminates a foreground worker and its dedicated App Server before a delayed write", {

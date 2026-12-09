@@ -52,6 +52,7 @@ export interface CodexAppServerClientOptions {
   clientInfo?: ClientInfo;
   capabilities?: InitializeCapabilities;
   brokerEndpoint?: string;
+  brokerSignal?: AbortSignal;
   disableBroker?: boolean;
   reuseExistingBroker?: boolean;
   onDirectProcessGroup?: (pid: number | null) => void;

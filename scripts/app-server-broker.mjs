@@ -13,6 +13,7 @@ import { parseBrokerEndpoint } from "./lib/broker-endpoint.mjs";
 import { BROKER_IDLE_TIMEOUT_ENV } from "./lib/broker-lifecycle.mjs";
 
 const DEFAULT_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
+const ABANDONED_INTERRUPT_TIMEOUT_MS = 2000;
 const STREAMING_METHODS = new Set(["turn/start", "review/start", "thread/compact/start"]);
 
 function buildStreamThreadIds(method, params, result) {
@@ -77,6 +78,7 @@ async function main() {
   let activeStreamSocket = null;
   let activeStreamThreadIds = null;
   let activeStreamTurn = null;
+  let abandoningTurn = false;
   let pendingRequests = 0;
   let idleTimer = null;
   let shuttingDown = false;
@@ -123,14 +125,31 @@ async function main() {
 
   function interruptAbandonedTurn(turn) {
     if (!turn || turn.interruptRequested || shuttingDown) return;
+    abandoningTurn = true;
     pendingRequests += 1;
-    const { threadId, turnId } = turn;
-    void appClient.request("turn/interrupt", { threadId, turnId }).catch((error) => {
+    // Keep new turns off this App Server while we try to stop the orphan.
+    const timeout = setTimeout(() => void shutdown(server).catch(fail), ABANDONED_INTERRUPT_TIMEOUT_MS);
+    void requestTurnInterrupt(turn).catch((error) => {
       process.stderr.write(`Could not interrupt a disconnected Codex turn: ${error.message}\n`);
     }).finally(() => {
+      clearTimeout(timeout);
+      abandoningTurn = false;
       pendingRequests -= 1;
       scheduleIdleShutdown();
     });
+  }
+
+  function requestTurnInterrupt(turn) {
+    const { threadId, turnId } = turn;
+    return turn.interruptRequest ??= appClient.request("turn/interrupt", { threadId, turnId })
+      .then((result) => {
+        turn.interruptRequested = true;
+        return result;
+      })
+      .catch((error) => {
+        turn.interruptRequest = null;
+        throw error;
+      });
   }
 
   async function shutdown(server, requester = null, requestId = null) {
@@ -215,10 +234,9 @@ async function main() {
         const allowInterruptDuringActiveStream =
           isInterruptRequest(message) && activeStreamSocket && activeStreamSocket !== socket && !activeRequestSocket;
 
-        if (
-          ((activeRequestSocket && activeRequestSocket !== socket) || (activeStreamSocket && activeStreamSocket !== socket)) &&
-          !allowInterruptDuringActiveStream
-        ) {
+        const busy = (activeRequestSocket && activeRequestSocket !== socket) ||
+          (activeStreamSocket && activeStreamSocket !== socket);
+        if (abandoningTurn || (busy && !allowInterruptDuringActiveStream)) {
           send(socket, {
             id: message.id,
             error: buildJsonRpcError(BROKER_BUSY_RPC_CODE, "Shared Codex broker is busy.")
@@ -229,10 +247,11 @@ async function main() {
         if (allowInterruptDuringActiveStream) {
           pendingRequests += 1;
           try {
-            const result = await appClient.request(message.method, message.params ?? {});
-            if (activeStreamTurn && activeStreamTurn.threadId === message.params?.threadId && activeStreamTurn.turnId === message.params?.turnId) {
-              activeStreamTurn.interruptRequested = true;
-            }
+            const matchesTurn = activeStreamTurn && activeStreamTurn.threadId === message.params?.threadId &&
+              activeStreamTurn.turnId === message.params?.turnId;
+            const result = matchesTurn
+              ? await requestTurnInterrupt(activeStreamTurn)
+              : await appClient.request(message.method, message.params ?? {});
             send(socket, { id: message.id, result });
           } catch (error) {
             send(socket, {

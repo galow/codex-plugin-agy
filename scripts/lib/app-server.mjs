@@ -307,9 +307,13 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
   }
 
   async initialize() {
+    const signal = this.options.brokerSignal;
+    signal?.throwIfAborted();
     await new Promise((resolve, reject) => {
       const target = parseBrokerEndpoint(this.endpoint);
       this.socket = net.createConnection({ path: target.path });
+      const abort = () => this.socket.destroy(signal.reason);
+      signal?.addEventListener("abort", abort, { once: true });
       this.socket.setEncoding("utf8");
       this.socket.on("connect", resolve);
       this.socket.on("data", (chunk) => {
@@ -322,6 +326,7 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
         this.handleExit(error);
       });
       this.socket.on("close", () => {
+        signal?.removeEventListener("abort", abort);
         this.handleExit(this.exitError);
       });
     });

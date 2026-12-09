@@ -918,7 +918,7 @@ async function handleCancel(argv) {
   if (!pending) throw new Error(`Job ${job.id} is already finished.`);
   const { threadId, turnId } = pending;
 
-  const interrupt = await interruptAppServerTurn(cwd, pending.directProcessGroup ? {} : { threadId, turnId });
+  const interrupt = await interruptAppServerTurn(workspaceRoot, pending.directProcessGroup ? {} : { threadId, turnId });
   const nextJob = transitionJob(workspaceRoot, job.id, (previous) => {
     if (previous?.phase !== "cancelling") return null;
     terminateProcessTree(previous.directProcessGroup);

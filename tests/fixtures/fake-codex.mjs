@@ -81,6 +81,7 @@ lines.on("line", async (line) => {
       if (prompt === "Hold the fixture turn") {
         heldTurn = { threadId: params.threadId, turnId: turn.id };
         turn.status = "inProgress";
+        send({ method: "turn/started", params: { threadId: params.threadId, turn } });
         result = { turn };
         break;
       }
@@ -127,6 +128,7 @@ lines.on("line", async (line) => {
       break;
     }
     case "turn/interrupt":
+      if (process.env.TEST_CODEX_IGNORE_INTERRUPT) return;
       if (heldTurn?.turnId === params.turnId && heldTurn?.threadId === params.threadId) {
         send({ method: "turn/completed", params: {
           threadId: heldTurn.threadId, turn: { id: heldTurn.turnId, status: "interrupted" }

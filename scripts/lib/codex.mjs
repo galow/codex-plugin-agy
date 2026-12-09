@@ -46,6 +46,7 @@ import { binaryAvailable } from "./process.mjs";
 
 const SERVICE_NAME = "antigravity_codex_plugin";
 const TASK_THREAD_PREFIX = "Codex Plugin Task";
+const INTERRUPT_TIMEOUT_MS = 2000;
 
 function cleanCodexStderr(stderr) {
   return stderr
@@ -880,19 +881,20 @@ export async function interruptAppServerTurn(cwd, { threadId, turnId }) {
     };
   }
 
-  const availability = getCodexAvailability(cwd);
-  if (!availability.available) {
+  const { endpoint } = getSessionRuntimeStatus(process.env, cwd);
+  if (!endpoint) {
     return {
       attempted: false,
       interrupted: false,
       transport: null,
-      detail: availability.detail
+      detail: "No shared Codex broker is running."
     };
   }
 
+  const signal = AbortSignal.timeout(INTERRUPT_TIMEOUT_MS);
   let client = null;
   try {
-    client = await CodexAppServerClient.connect(cwd, { reuseExistingBroker: true });
+    client = await CodexAppServerClient.connect(cwd, { brokerEndpoint: endpoint, brokerSignal: signal });
     await client.request("turn/interrupt", { threadId, turnId });
     return {
       attempted: true,
@@ -905,7 +907,9 @@ export async function interruptAppServerTurn(cwd, { threadId, turnId }) {
       attempted: true,
       interrupted: false,
       transport: client?.transport ?? null,
-      detail: error instanceof Error ? error.message : String(error)
+      detail: signal.aborted
+        ? "Timed out waiting for the shared Codex broker to interrupt the turn."
+        : error instanceof Error ? error.message : String(error)
     };
   } finally {
     await client?.close().catch(() => {});

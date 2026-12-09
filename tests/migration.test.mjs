@@ -165,15 +165,22 @@ test("interrupted v1 index writes recover from the complete job record and prese
   const details = { id: "interrupted", status: "completed", sessionId: "A", jobClass: "task", threadId: "thread-A", rendered: "Finished", result: { rawOutput: "Finished" } };
   fs.writeFileSync(path.join(dir, "jobs", "interrupted.json"), JSON.stringify(details));
   fs.writeFileSync(path.join(dir, "jobs", "unindexed.json"), JSON.stringify({ ...details, id: "unindexed" }));
+  const corrupt = path.join(dir, "jobs", "corrupt.json");
+  fs.writeFileSync(corrupt, '{"status":');
   fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify({
     version: 1, config: { stopReviewGate: true },
-    jobs: [{ id: "interrupted", status: "running" }, { id: "legacy", sessionId: "B", status: "queued" }]
+    jobs: [
+      { id: "corrupt", status: "completed" },
+      { id: "interrupted", status: "running" },
+      { id: "legacy", sessionId: "B", status: "queued" }
+    ]
   }));
   const args = ["interrupted", "--session-id", "A", "--json"];
   assert.equal(jsonOutput(runCli(ws, ["status", ...args])).job.status, "completed");
   assert.equal(jsonOutput(runCli(ws, ["result", ...args])).storedJob.result.rawOutput, "Finished");
   assert.match(runCli(ws, ["cancel", ...args]).stderr, /No active job/);
   assert.deepEqual(listJobs(ws.cwd).map(job => job.id).sort(), ["interrupted", "legacy", "unindexed"]);
+  assert.equal(fs.readFileSync(corrupt, "utf8"), '{"status":');
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, "state.json"))), { version: 2, config: { stopReviewGate: true } });
   assert.equal(jsonOutput(runCli(ws, ["cancel", "legacy", "--session-id", "B", "--json"])).status, "cancelled");
 });

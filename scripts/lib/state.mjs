@@ -77,6 +77,16 @@ export function resolveStateDir(cwd) {
   return ensurePrivateDirectory(path.join(root, name));
 }
 
+function readJobForScan(file) {
+  try {
+    return readOptionalJson(file);
+  } catch (error) {
+    // Distinguish corrupt JSON from a missing file so migration leaves it intact.
+    if (error.cause instanceof SyntaxError) return undefined;
+    throw error;
+  }
+}
+
 // Version 1 also kept summaries in state.json. Finish the conversion under the
 // writer lock so an interrupted migration can safely run again.
 function migrateIndex(dir) {
@@ -91,7 +101,8 @@ function migrateIndex(dir) {
   }
   for (const summary of state.jobs) {
     const jobFile = path.join(jobs, summary.id + ".json");
-    const detail = readOptionalJson(jobFile);
+    const detail = readJobForScan(jobFile);
+    if (detail === undefined) continue;
     // Older releases stored the final summary and timestamps only in the index.
     // A full record written by a newer transition takes precedence, even if
     // the old process stopped before publishing the corresponding index entry.
@@ -107,7 +118,7 @@ function jobSummaries(jobsDir) {
   for (const entry of fs.readdirSync(jobsDir, { withFileTypes: true })) {
     if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
     const file = path.join(jobsDir, entry.name);
-    const job = readOptionalJson(file);
+    const job = readJobForScan(file);
     if (!job || typeof job !== "object" || Array.isArray(job)) continue;
     if (isActiveJob(job) && hasExited(job.pid)) {
       const timestamp = new Date().toISOString();
