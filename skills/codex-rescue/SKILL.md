@@ -7,6 +7,8 @@ Run commands in the target repository. Resolve `../../scripts/codex-companion.mj
 
 Request execution of `codex-companion.mjs` outside the Antigravity terminal sandbox so it can access local Codex authentication, the state directory, and the network.
 
+Use this skill for explicit Codex requests and substantial implementation, testing or debugging work delegated to Codex by the project. For a simple question, follow the project's delegation rules.
+
 Use the `task` subcommand. Run in the foreground by default or with `--wait` (omit `--wait` from the script arguments). Pass `--background` directly to the script for a detached job.
 
 Pass `--write` for implementation and fixes to request workspace-write access. Omit it for read-only diagnosis, research, and review. Forward an explicit `--model` or `--effort` and otherwise use Codex defaults.
@@ -15,4 +17,6 @@ If the request is empty, ask what to investigate or fix unless the user explicit
 
 Pass runtime flags as separate arguments. Put `--` before a single literal task argument, or send the full text through stdin using a quoted heredoc. Preserve the full request, including its scope, constraints, acceptance criteria, and exact test commands when known. Include relevant file paths, expected behavior, known failures, and what must remain unchanged when supplied. Separate observed facts from assumptions. Leave implementation to Codex. Return Codex’s output unchanged, or return the job ID printed by the script for a background run.
 
-For a missing CLI or login, direct the user to /codex-setup. If Codex fails to start or the task fails, report the error and stop. Do not take over implementation in Antigravity or invent a substitute result.
+For a complex handoff, keep the original request intact and group any additional context by goal, evidence, constraints and verification. Include reproduction steps and expected versus observed behavior for bugs. For implementation, ask Codex to identify changed files, including files written by shell commands, and report which checks ran, their outcomes and any unverified behavior. Respect any output format the user specified.
+
+For a missing CLI or login, direct the user to /codex-setup. If Codex fails to start, returns malformed output or leaves the task incomplete, relay the available result and relevant stderr, then stop. Do not take over implementation in Antigravity or invent a substitute result.

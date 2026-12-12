@@ -8,6 +8,6 @@ Run commands in the target repository. Resolve `../../scripts/codex-companion.mj
 
 Request execution of `codex-companion.mjs` outside the Antigravity terminal sandbox so it can access local Codex authentication, the state directory, and the network.
 
-Run `result` with the supplied job ID, if any. Return the full output verbatim. Preserve job and thread IDs, status, verdict, findings, file paths, line numbers, artifacts, errors, and follow-up commands.
+Run `result` with the supplied job ID, if any. Return the full output verbatim. Preserve job and thread IDs, status, verdict, findings, file paths, line numbers, artifacts, errors, and follow-up commands. Keep the original severity order, evidence, uncertainties, open questions and verification results. If retrieval fails, relay the error and any actionable stderr. Retrieving a review ends with presenting its findings. Apply fixes only on an explicit request.
 
 Only pass `--all-sessions` when the user explicitly requests cross-session access and supplies one full job ID. Never retry a failed lookup with broader access automatically.

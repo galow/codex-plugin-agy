@@ -849,7 +849,7 @@ async function handleStatus(argv) {
           pollIntervalMs: options["poll-interval-ms"]
         })
       : buildSingleJobSnapshot(cwd, reference, sessionOptions);
-    outputCommandResult(snapshot, renderJobStatusReport(snapshot.job), options.json);
+    outputCommandResult(snapshot, renderJobStatusReport(snapshot.job, sessionOptions), options.json);
     return;
   }
 
@@ -920,7 +920,8 @@ async function handleCancel(argv) {
 
   const cwd = resolveCommandCwd(options);
   const reference = positionals[0] ?? "";
-  const { workspaceRoot, job } = resolveCancelableJob(cwd, reference, jobLookupOptions(options, positionals));
+  const sessionOptions = jobLookupOptions(options, positionals);
+  const { workspaceRoot, job } = resolveCancelableJob(cwd, reference, sessionOptions);
   // Reserve the cancellation before waiting for the broker. A queued worker
   // cannot start, and an active worker can still save its file-change evidence.
   const pending = transitionJob(workspaceRoot, job.id, (previous) =>
@@ -956,7 +957,7 @@ async function handleCancel(argv) {
     turnInterrupted: interrupt.interrupted
   };
 
-  outputCommandResult(payload, renderCancelReport(nextJob), options.json);
+  outputCommandResult(payload, renderCancelReport(nextJob, sessionOptions), options.json);
 }
 
 async function handleShutdown(argv) {

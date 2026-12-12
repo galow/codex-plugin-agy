@@ -101,8 +101,9 @@ function escapeMarkdownCell(value) {
 }
 
 function formatCodexResumeCommand(job) {
-  // Stop reviews created by older versions were ephemeral.
-  if (!job?.threadId || (job.kind === "stop-review" && !job.persistThread)) {
+  // Tasks predate the persistence flag. Only explicitly persisted reviews can resume.
+  const persisted = job?.persistThread ?? (job?.jobClass === "task" && job.kind !== "stop-review");
+  if (!job?.threadId || !persisted) {
     return null;
   }
   return `codex resume ${job.threadId}`;
@@ -147,11 +148,12 @@ function pushJobDetails(lines, job, options = {}) {
   if (job.logFile && options.showLog) {
     lines.push(`  Log: ${job.logFile}`);
   }
+  const reference = options.allSessions ? `--all-sessions ${job.id}` : job.id;
   if ((job.status === "queued" || job.status === "running") && options.showCancelHint) {
-    lines.push(`  Cancel: /codex-cancel ${job.id}`);
+    lines.push(`  Cancel: /codex-cancel ${reference}`);
   }
   if (job.status !== "queued" && job.status !== "running" && options.showResultHint) {
-    lines.push(`  Result: /codex-result ${job.id}`);
+    lines.push(`  Result: /codex-result ${reference}`);
   }
   if (job.status !== "queued" && job.status !== "running" && job.jobClass === "task" && job.write && options.showReviewHint) {
     lines.push("  Review changes: /codex-review --wait");
@@ -376,9 +378,10 @@ export function renderStatusReport(report) {
   return `${lines.join("\n").trimEnd()}\n`;
 }
 
-export function renderJobStatusReport(job) {
+export function renderJobStatusReport(job, options = {}) {
   const lines = ["# Codex Job Status", ""];
   pushJobDetails(lines, job, {
+    allSessions: options.allSessions,
     showElapsed: job.status === "queued" || job.status === "running",
     showDuration: job.status !== "queued" && job.status !== "running",
     showLog: true,
@@ -431,7 +434,7 @@ export function renderStoredJobResult(job, storedJob) {
   return `${lines.join("\n").trimEnd()}\n`;
 }
 
-export function renderCancelReport(job) {
+export function renderCancelReport(job, options = {}) {
   const lines = [
     "# Codex Cancel",
     "",
@@ -445,7 +448,9 @@ export function renderCancelReport(job) {
   if (job.summary) {
     lines.push(`- Summary: ${job.summary}`);
   }
-  lines.push("- Check `/codex-status` for the updated queue.");
+  lines.push(options.allSessions
+    ? `- Check \`/codex-status --all-sessions ${job.id}\` for the updated job.`
+    : "- Check `/codex-status` for the updated queue.");
 
   return `${lines.join("\n").trimEnd()}\n`;
 }

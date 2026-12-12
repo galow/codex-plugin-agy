@@ -209,6 +209,35 @@ test("cross-session commands require opt-in and one exact ID, including while wa
   assert.equal(jsonOutput(lookup("cancel", active)).jobId, active);
 });
 
+test("cross-session text hints preserve explicit scope and normal hints stay local", (t) => {
+  const ws = makeWorkspace(t);
+  const done = seedTask(ws, "other", "completed");
+  const active = seedTask(ws, "other", "queued");
+  const lookup = (command, id) => runCli(ws, [command, "--session-id", "current", "--all-sessions", id]);
+  const report = lookup("status", done).stdout;
+  assert.ok(report.includes(`/codex-result --all-sessions ${done}`));
+  assert.match(report, /codex resume thread-other/);
+  assert.ok(lookup("status", active).stdout.includes(`/codex-cancel --all-sessions ${active}`));
+  assert.ok(lookup("result", active).stderr.includes(`/codex-status --all-sessions ${active}`));
+  assert.ok(lookup("cancel", active).stdout.includes(`/codex-status --all-sessions ${active}`));
+  assert.ok(runCli(ws, ["status", "--session-id", "other", done]).stdout.includes(`/codex-result ${done}`));
+});
+
+test("ephemeral reviews show their thread ID without a resume command", (t) => {
+  const ws = makeWorkspace(t);
+  for (const kind of ["review", "adversarial-review"]) {
+    upsertJob(ws.cwd, {
+      id: kind, kind, jobClass: "review", status: "completed", sessionId: "current",
+      threadId: "temporary-thread", rendered: "Review complete"
+    });
+    for (const command of ["status", "result"]) {
+      const output = runCli(ws, [command, "--session-id", "current", kind]).stdout;
+      assert.match(output, /temporary-thread/);
+      assert.doesNotMatch(output, /codex resume/);
+    }
+  }
+});
+
 test("invalid records do not break prefix lookup or redirect cleanup to a healthy job", (t) => {
   const ws = makeWorkspace(t);
   const save = (name, data) => fs.writeFileSync(resolveJobFile(ws.cwd, name), JSON.stringify(data));

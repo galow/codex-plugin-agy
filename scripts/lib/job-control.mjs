@@ -266,7 +266,8 @@ export function resolveResultJob(cwd, reference, options = {}) {
 
   const active = matchJobReference(jobs, reference, (job) => job.status === "queued" || job.status === "running");
   if (active) {
-    throw new Error(`Job ${active.id} is still ${active.status}. Check /codex-status and try again once it finishes.`);
+    const target = options.allSessions ? `--all-sessions ${active.id}` : active.id;
+    throw new Error(`Job ${active.id} is still ${active.status}. Check /codex-status ${target} and try again once it finishes.`);
   }
 
   if (reference) {
