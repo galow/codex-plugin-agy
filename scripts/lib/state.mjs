@@ -77,9 +77,22 @@ export function resolveStateDir(cwd) {
   return ensurePrivateDirectory(path.join(root, name));
 }
 
+function validJobId(id) {
+  return typeof id === "string" && /^[a-zA-Z0-9_-]+$/.test(id);
+}
+
+function validJob(job, filename = null) {
+  return validJobId(job?.id) && (filename === null || filename === job.id + ".json") &&
+    ["queued", "running", "completed", "failed", "cancelled"].includes(job.status) &&
+    ["sessionId", "threadId", "logFile", "updatedAt", "summary", "title"].every(key =>
+      job[key] == null || typeof job[key] === "string") &&
+    [job.reviewFiles, job.result?.touchedFiles].every(files =>
+      files == null || (Array.isArray(files) && files.every(name => typeof name === "string")));
+}
+
 function readJobForScan(file) {
   try {
-    return readOptionalJson(file);
+    return readOptionalJson(file) ?? (fs.existsSync(file) ? undefined : null);
   } catch (error) {
     // Distinguish corrupt JSON from a missing file so migration leaves it intact.
     if (error.cause instanceof SyntaxError) return undefined;
@@ -100,15 +113,16 @@ function migrateIndex(dir) {
     }
   }
   for (const summary of state.jobs) {
+    if (!validJobId(summary?.id)) continue;
     const jobFile = path.join(jobs, summary.id + ".json");
     const detail = readJobForScan(jobFile);
-    if (detail === undefined) continue;
+    if (detail !== null && !validJob(detail, path.basename(jobFile))) continue;
     // Older releases stored the final summary and timestamps only in the index.
     // A full record written by a newer transition takes precedence, even if
     // the old process stopped before publishing the corresponding index entry.
     const merged = { ...summary, ...detail };
     if (detail && !detail.updatedAt && detail.status === summary.status) Object.assign(merged, summary);
-    atomicWriteJson(jobFile, merged);
+    if (validJob(merged, path.basename(jobFile))) atomicWriteJson(jobFile, merged);
   }
   atomicWriteJson(file, { version: 2, config: state.config ?? DEFAULT_CONFIG });
 }
@@ -119,7 +133,7 @@ function jobSummaries(jobsDir) {
     if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
     const file = path.join(jobsDir, entry.name);
     const job = readJobForScan(file);
-    if (!job || typeof job !== "object" || Array.isArray(job)) continue;
+    if (!validJob(job, entry.name)) continue;
     if (isActiveJob(job) && hasExited(job.pid)) {
       const timestamp = new Date().toISOString();
       const patch = job.phase === "cancelling" ? cancelledJobPatch(timestamp) : {
@@ -140,13 +154,27 @@ export function generateJobId(prefix = "job") {
   return `${prefix}-${Date.now().toString(36)}-${random}`;
 }
 
+function resumeFile(dir, sessionId) {
+  const key = createHash("sha256").update(sessionId).digest("hex");
+  return path.join(dir, "resume-" + key + ".json");
+}
+
+export function readResumeCandidate(cwd, sessionId) {
+  if (!sessionId) return null;
+  const saved = readJobForScan(resumeFile(resolveStateDir(cwd), sessionId));
+  return saved?.sessionId === sessionId && validJob(saved) && isResumableTask(saved)
+    ? saved : null;
+}
+
 export function transitionJob(cwd, id, change) {
+  if (!validJobId(id)) throw new Error("Invalid job ID.");
   const dir = resolveStateDir(cwd);
   return withStateLock(dir, () => {
     migrateIndex(dir);
     const jobs = ensurePrivateDirectory(path.join(dir, "jobs"));
     const file = path.join(jobs, id + ".json");
     const previous = readOptionalJson(file);
+    if (previous !== null && !validJob(previous, path.basename(file))) throw new Error("Invalid job record for " + id);
     const patch = change(previous);
     if (!patch) return null;
     const timestamp = new Date().toISOString();
@@ -154,7 +182,7 @@ export function transitionJob(cwd, id, change) {
     atomicWriteJson(file, next);
     if (!previous || previous.status !== next.status) {
       const summaries = jobSummaries(jobs);
-      // Keep one resumable task per identified session beyond the recent history.
+      // Only the latest thread per session needs to survive history pruning.
       const latestResumable = new Map();
       for (const job of summaries) {
         if (job.sessionId && isResumableTask(job) && !latestResumable.has(job.sessionId)) {
@@ -162,7 +190,13 @@ export function transitionJob(cwd, id, change) {
         }
       }
       for (const job of summaries.slice(MAX_JOBS)) {
-        if (isActiveJob(job) || latestResumable.get(job.sessionId) === job.id) continue;
+        if (isActiveJob(job)) continue;
+        if (latestResumable.get(job.sessionId) === job.id) {
+          const { id, sessionId, jobClass, threadId, status, title, completedAt, updatedAt } = job;
+          atomicWriteJson(resumeFile(dir, sessionId), {
+            id, sessionId, jobClass, threadId, status, title, summary: job.summary?.slice(0, 256), completedAt, updatedAt
+          });
+        }
         const jobFile = path.join(jobs, job.id + ".json");
         preservePrunedJobReview(cwd, dir, jobFile, job);
         fs.rmSync(path.join(jobs, job.id + ".log"), { force: true });
@@ -200,10 +234,12 @@ export function getConfig(cwd) {
 }
 
 export function resolveJobFile(cwd, jobId) {
+  if (!validJobId(jobId)) throw new Error("Invalid job ID.");
   return path.join(resolveStateDir(cwd), "jobs", jobId + ".json");
 }
 
 export function resolveJobLogFile(cwd, jobId) {
+  if (!validJobId(jobId)) throw new Error("Invalid job ID.");
   const jobs = ensurePrivateDirectory(path.join(resolveStateDir(cwd), "jobs"));
   return path.join(jobs, jobId + ".log");
 }

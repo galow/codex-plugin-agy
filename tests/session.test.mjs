@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { loadBrokerSession } from "../scripts/lib/broker-lifecycle.mjs";
-import { listJobs, resolveJobFile, upsertJob } from "../scripts/lib/state.mjs";
+import { listJobs, readResumeCandidate, resolveJobFile, upsertJob } from "../scripts/lib/state.mjs";
 import { companionScript, jsonOutput, makeWorkspace, readTrace, runCli, waitUntil } from "./fixtures/workspace.mjs";
 
 const inheritedSession = { env: { CODEX_COMPANION_SESSION_ID: "other" } };
@@ -149,7 +149,7 @@ test("foreground resume records the explicit session and picks its thread", (t) 
   assert.equal(job.sessionId, "current");
 });
 
-test("other chats cannot prune the last resumable task of a session", (t) => {
+test("pruning full results and logs keeps the latest thread resumable per session", (t) => {
   const ws = makeWorkspace(t);
   const session = ["--session-id", "current", "--json"];
   const original = jsonOutput(runCli(ws, ["task", ...session, "--", "First task"]));
@@ -163,11 +163,64 @@ test("other chats cannot prune the last resumable task of a session", (t) => {
   }
 
   const records = listJobs(ws.cwd);
-  assert.equal(records.length, 51);
-  assert.deepEqual(records.filter(({ sessionId }) => sessionId === "current").map(({ id }) => id), [latest.jobId]);
+  assert.equal(records.length, 50);
+  assert.ok(records.every(job => job.sessionId === "other"));
+  assert.equal(fs.existsSync(resolveJobFile(ws.cwd, latest.jobId)), false);
+  assert.equal(fs.existsSync(resolveJobFile(ws.cwd, latest.jobId).replace(/\.json$/, ".log")), false);
   assert.equal(runCli(ws, ["result", original.jobId, ...session]).status, 1);
   assert.equal(jsonOutput(runCli(ws, ["task-resume-candidate", ...session])).candidate.id, latest.jobId);
   assert.equal(jsonOutput(runCli(ws, ["task", "--resume", ...session])).threadId, latest.threadId);
+});
+
+test("75 distinct sessions keep only 50 full records plus active work and compact resume data", (t) => {
+  const ws = makeWorkspace(t);
+  const active = seedTask(ws, "active", "queued");
+  for (let i = 0; i < 75; i++) {
+    upsertJob(ws.cwd, {
+      id: "task-" + i, sessionId: "chat-" + i, jobClass: "task", status: "completed",
+      threadId: "thread-" + i, summary: "x".repeat(1000), result: { rawOutput: "private result" }
+    });
+  }
+  const jobs = listJobs(ws.cwd);
+  assert.equal(jobs.length, 51);
+  assert.ok(jobs.some(job => job.id === active));
+  for (let i = 0; i < 25; i++) {
+    const candidate = readResumeCandidate(ws.cwd, "chat-" + i);
+    assert.equal(candidate.threadId, "thread-" + i);
+    assert.equal(candidate.result, undefined);
+    assert.equal(candidate.summary.length, 256);
+  }
+  assert.equal(readResumeCandidate(ws.cwd, "unrelated"), null);
+});
+
+test("cross-session commands require opt-in and one exact ID, including while waiting", (t) => {
+  const ws = makeWorkspace(t);
+  const done = seedTask(ws, "other", "completed");
+  const active = seedTask(ws, "other", "queued");
+  const lookup = (command, ...args) =>
+    runCli(ws, [command, "--session-id", "current", "--all-sessions", "--json", ...args]);
+  for (const command of ["status", "result", "cancel"]) {
+    assert.equal(lookup(command).status, 1);
+    assert.equal(lookup(command, "task-other-" + (command === "cancel" ? "q" : "c")).status, 1);
+    assert.equal(lookup(command, active, done).status, 1);
+  }
+  assert.equal(jsonOutput(lookup("status", done, "--wait")).job.id, done);
+  assert.equal(jsonOutput(lookup("result", done)).job.id, done);
+  assert.equal(jsonOutput(lookup("cancel", active)).jobId, active);
+});
+
+test("invalid records do not break prefix lookup or redirect cleanup to a healthy job", (t) => {
+  const ws = makeWorkspace(t);
+  const save = (name, data) => fs.writeFileSync(resolveJobFile(ws.cwd, name), JSON.stringify(data));
+  for (let i = 0; i < 49; i++) upsertJob(ws.cwd, { id: "review-" + i, status: "completed" });
+  const base = { sessionId: "current", status: "completed", updatedAt: "2000-01-01" };
+  save("missing", base);
+  save("broken", { ...base, id: "broken", status: "unknown" });
+  save("copy", { ...base, id: "good-task" });
+  upsertJob(ws.cwd, { id: "good-task", status: "completed", sessionId: "current" });
+  assert.equal(listJobs(ws.cwd).length, 50);
+  assert.equal(jsonOutput(runCli(ws, ["result", "good", "--session-id", "current", "--json"])).job.id, "good-task");
+  for (const id of ["missing", "broken", "copy", "good-task"]) assert.ok(fs.existsSync(resolveJobFile(ws.cwd, id)));
 });
 
 test("background resume propagates the explicit session to the detached worker", (t) => {

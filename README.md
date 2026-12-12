@@ -34,7 +34,9 @@ Antigravity 的外层终端沙箱可能阻止 Codex 访问本机认证、状态�
 
 插件在会话开始时提供当前聊天 ID。命令按 `--session-id`、`CODEX_COMPANION_SESSION_ID`、`ANTIGRAVITY_CONVERSATION_ID` 的顺序选取会话。单独运行脚本时，可为同一组命令指定同一个会话 ID。没有会话 ID 时，使用命令返回的完整任务 ID 查询或取消任务。前台命令的 JSON 输出包含 `jobId`，文本模式在 stderr 显示任务 ID。
 
-仓库保留最近 50 条任务记录，也保留进行中的任务和每个已标识会话最近的一条可续跑任务。自动续跑只对已标识的会话开放，自动 Stop 审查不会成为续跑候选。
+任务查询和取消默认限定在当前会话。要从新会话访问同一仓库的旧任务，可使用 `/codex-status --all-sessions <完整任务ID>`、`/codex-result --all-sessions <完整任务ID>` 或 `/codex-cancel --all-sessions <完整任务ID>`。该选项不接受前缀，也不能列出其他会话的任务。`status --all` 仍只显示当前会话的全部可用记录。
+
+仓库保留最近 50 条完整任务记录和所有进行中的任务。超出范围的已结束任务会清理结果和日志。每个已标识会话最近的可续跑任务在清理时会另存线程 ID 和简短摘要等信息，供该会话继续使用 `--resume`，清理后无法再通过 `result` 取回完整输出。自动 Stop 审查不会成为续跑候选。扫描时会跳过格式错误或 ID 与文件名不符的记录，保留原文件。
 
 共享 broker 在没有客户端连接和进行中的请求或流时开始计时，默认空闲 30 分钟后自动退出，并清理 socket 和 PID 文件。可以通过环境变量 `CODEX_COMPANION_BROKER_IDLE_TIMEOUT_MS` 设置空闲毫秒数，设为 `0` 可禁用自动退出。也可以从目标仓库运行 `node scripts/codex-companion.mjs shutdown` 主动关闭该仓库的 broker。
 

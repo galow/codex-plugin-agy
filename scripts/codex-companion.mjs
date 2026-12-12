@@ -34,6 +34,7 @@ import {
   isResumableTask,
   isUserTask,
   listJobs,
+  readResumeCandidate,
   resolveStateDir,
   setConfig,
   STOP_REVIEW_TITLE,
@@ -88,9 +89,9 @@ function printUsage() {
       "  node scripts/codex-companion.mjs review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>]",
       "  node scripts/codex-companion.mjs adversarial-review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [focus text]",
       "  node scripts/codex-companion.mjs task [--background] [--write] [--resume-last|--resume|--fresh] [--model <model|spark>] [--effort <none|minimal|low|medium|high|xhigh>] [prompt]",
-      "  node scripts/codex-companion.mjs status [job-id] [--all] [--json]",
-      "  node scripts/codex-companion.mjs result [job-id] [--json]",
-      "  node scripts/codex-companion.mjs cancel [job-id] [--json]",
+      "  node scripts/codex-companion.mjs status [job-id] [--all-sessions] [--all] [--json]",
+      "  node scripts/codex-companion.mjs result [job-id] [--all-sessions] [--json]",
+      "  node scripts/codex-companion.mjs cancel [job-id] [--all-sessions] [--json]",
       "  node scripts/codex-companion.mjs task-resume-candidate [--json]",
       "  node scripts/codex-companion.mjs transfer [--session-id <id>] [--source <transcript.jsonl>] [--cwd <path>] [--json]",
       "  node scripts/codex-companion.mjs shutdown [--cwd <path>] [--json]",
@@ -324,7 +325,9 @@ function getTaskResumeState(cwd, options = {}) {
   const jobs = sortJobsNewestFirst(listJobs(workspaceRoot)).filter((job) => job.id !== options.excludeJobId);
   const visibleJobs = filterJobsForCurrentSession(jobs, options);
   const activeTask = visibleJobs.find((job) => isUserTask(job) && isActiveJob(job)) ?? null;
-  return { activeTask, candidate: activeTask ? null : visibleJobs.find(isResumableTask) ?? null };
+  if (activeTask) return { activeTask, candidate: null };
+  const candidate = visibleJobs.find(isResumableTask) ?? readResumeCandidate(workspaceRoot, options.sessionId);
+  return { activeTask, candidate };
 }
 
 async function executeReviewRun(request) {
@@ -822,15 +825,22 @@ async function handleTaskWorker(argv) {
   );
 }
 
+function jobLookupOptions(options, positionals) {
+  if (options["all-sessions"] && (positionals.length !== 1 || !positionals[0])) {
+    throw new Error("--all-sessions requires one full job ID.");
+  }
+  return { sessionId: options["session-id"], allSessions: options["all-sessions"] };
+}
+
 async function handleStatus(argv) {
   const { options, positionals } = parseCommandInput(argv, {
     valueOptions: ["cwd", "timeout-ms", "poll-interval-ms"],
-    booleanOptions: ["json", "all", "wait"]
+    booleanOptions: ["all-sessions", "json", "all", "wait"]
   });
 
   const cwd = resolveCommandCwd(options);
   const reference = positionals[0] ?? "";
-  const sessionOptions = { sessionId: options["session-id"] };
+  const sessionOptions = jobLookupOptions(options, positionals);
   if (reference) {
     const snapshot = options.wait
       ? await waitForSingleJobSnapshot(cwd, reference, {
@@ -854,12 +864,12 @@ async function handleStatus(argv) {
 function handleResult(argv) {
   const { options, positionals } = parseCommandInput(argv, {
     valueOptions: ["cwd"],
-    booleanOptions: ["json"]
+    booleanOptions: ["all-sessions", "json"]
   });
 
   const cwd = resolveCommandCwd(options);
   const reference = positionals[0] ?? "";
-  const { workspaceRoot, job } = resolveResultJob(cwd, reference, { sessionId: options["session-id"] });
+  const { workspaceRoot, job } = resolveResultJob(cwd, reference, jobLookupOptions(options, positionals));
   const storedJob = readStoredJob(workspaceRoot, job.id);
   const payload = {
     job,
@@ -905,12 +915,12 @@ function handleTaskResumeCandidate(argv) {
 async function handleCancel(argv) {
   const { options, positionals } = parseCommandInput(argv, {
     valueOptions: ["cwd"],
-    booleanOptions: ["json"]
+    booleanOptions: ["all-sessions", "json"]
   });
 
   const cwd = resolveCommandCwd(options);
   const reference = positionals[0] ?? "";
-  const { workspaceRoot, job } = resolveCancelableJob(cwd, reference, { sessionId: options["session-id"] });
+  const { workspaceRoot, job } = resolveCancelableJob(cwd, reference, jobLookupOptions(options, positionals));
   // Reserve the cancellation before waiting for the broker. A queued worker
   // cannot start, and an active worker can still save its file-change evidence.
   const pending = transitionJob(workspaceRoot, job.id, (previous) =>

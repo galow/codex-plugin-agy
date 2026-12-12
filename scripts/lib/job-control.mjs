@@ -20,6 +20,7 @@ export function getCurrentSessionId(options = {}) {
 }
 
 export function filterJobsForCurrentSession(jobs, options = {}, reference = "") {
+  if (options.allSessions) return jobs.filter(job => job.id === reference);
   const sessionId = getCurrentSessionId(options);
   if (!sessionId) {
     return jobs.filter((job) => !job.sessionId && job.id === reference);

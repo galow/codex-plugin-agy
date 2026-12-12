@@ -14,6 +14,8 @@ Use `adversarial-review`. Pass each option and its value as separate arguments. 
 node "$companion" adversarial-review --session-id "$session_id" --base main -- 'Check the retry behavior.'
 ```
 
-For `--background`, use Antigravity’s asynchronous terminal execution. Once started, tell the user they can check progress with `/codex-status` and end the turn without polling. For `--wait`, wait for command completion. If unspecified, ask the user whether to wait or run in the background.
+For `--background`, use Antigravity’s asynchronous terminal execution. Once started, tell the user they can check progress with `/codex-status` and end the turn without polling. For `--wait`, wait for command completion. Honor either explicit mode without asking.
+
+When neither mode is specified, estimate the scope before asking once. For working-tree or auto scope, run `git status --short --untracked-files=all` and check both `git diff --shortstat --cached` and `git diff --shortstat`. Count untracked files even if the diff is empty. For a branch or explicit base, including auto scope with a clean working tree, check `git diff --shortstat "<base>...HEAD"` with the resolved base. If the scope is uncertain, proceed with the review. Offer waiting and background execution, putting the recommendation first. Recommend waiting only for clearly small changes to one or two files. Otherwise recommend background execution.
 
 Keep the review read-only. Return Codex’s review output as-is. If there are findings, ask whether the user wants fixes and which findings to address. End the turn without editing code or applying fixes.
